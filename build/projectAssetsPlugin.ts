@@ -16,7 +16,9 @@ const MIME: Record<string, string> = {
   ".webm": "video/webm",
   ".ogv": "video/ogg",
   ".glb": "model/gltf-binary",
-  ".gltf": "model/gltf+json"
+  ".gltf": "model/gltf+json",
+  ".hdr": "application/octet-stream",
+  ".exr": "application/octet-stream"
 };
 
 function parseByteRange(rangeHeader: string, size: number): { start: number; end: number } | null {
@@ -121,15 +123,21 @@ export function projectAssetsPlugin(): PluginOption {
     async closeBundle() {
       const movieSrc = resolveMoviesDir();
       const shellSrc = resolve(process.cwd(), "models/Shell.glb");
+      const seasideHdrSrc = resolve(process.cwd(), "models/seaside.hdr");
       const moviesDest = join(outDir, "movies");
       const modelsDest = join(outDir, "models");
 
       if (existsSync(movieSrc)) {
         await cp(movieSrc, moviesDest, { recursive: true });
       }
-      if (existsSync(shellSrc)) {
+      if (existsSync(shellSrc) || existsSync(seasideHdrSrc)) {
         await mkdir(modelsDest, { recursive: true });
-        await cp(shellSrc, join(modelsDest, "Shell.glb"));
+        if (existsSync(shellSrc)) {
+          await cp(shellSrc, join(modelsDest, "Shell.glb"));
+        }
+        if (existsSync(seasideHdrSrc)) {
+          await cp(seasideHdrSrc, join(modelsDest, "seaside.hdr"));
+        }
       }
     }
   };

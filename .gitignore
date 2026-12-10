@@ -24,3 +24,16 @@ k8s/kubeconfig.*
 TEST_REPORT.md
 Test.md
 public/__qa_*.js
+
+# 本地 QA / 测试产物（截图、探针脚本、录帧、打包备份），不入库
+qa-run/
+public/qa/
+public/_qa_*.png
+/qa-*.png
+/qa-*.jpg
+/target-now.png
+*.rar
+vite.config.ts.timestamp-*.mjs
+scripts/qa-*
+scripts/.qa-*
+scripts/crop-*.ps1

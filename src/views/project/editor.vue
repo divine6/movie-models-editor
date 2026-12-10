@@ -25,7 +25,8 @@
       </div>
 
       <!-- 右侧：参数编辑面板（预览用 CSS 隐藏，避免 v-if 反复销毁导致堆内存爬升） -->
-      <div v-if="editor.nodes.length > 0" class="editor-body__right">
+      <!-- view-only 展示页（mode=view）为独立路由、不再切回编辑，直接不挂载，省去 145+ 模型树节点随切章重渲染 -->
+      <div v-if="editor.nodes.length > 0 && !editor.viewOnly" class="editor-body__right">
         <editor-config-panel />
       </div>
     </div>
@@ -128,13 +129,64 @@ if (import.meta.env.DEV) {
         id: ch.id,
         name: ch.name,
         startTime: ch.startTime,
-        endTime: ch.endTime
+        endTime: ch.endTime,
+        parentId: ch.parentId,
+        camera: ch.camera ?? null
       })),
     getActiveChapterIdForUi: () => editor.getActiveChapterIdForUi(),
     prevCh: () => editor.prevCh(),
     nextCh: () => editor.nextCh(),
     togglePlay: () => editor.togglePlay(),
+    togglePlus360Look: () => editor.togglePlus360Look(),
+    get plus360LookActive() {
+      return editor.plus360LookActive;
+    },
     togglePreview: () => editor.togglePreview(),
+    applyAntialiasingNow: () => (editor as { applyAntialiasingNow?: () => void }).applyAntialiasingNow?.(),
+    applyAO: () => (editor as { applyAO?: () => void }).applyAO?.(),
+    setGtaoBlendIntensity: (v: number) =>
+      (editor as { setGtaoBlendIntensity?: (v: number) => void }).setGtaoBlendIntensity?.(v),
+    setGtaoEnabled: (on: boolean) =>
+      (editor as { setGtaoEnabled?: (v: boolean) => boolean }).setGtaoEnabled?.(on) ?? false,
+    setAntialiasingMode: (mode: string) =>
+      (editor as { setAntialiasingMode?: (m: string) => void }).setAntialiasingMode?.(mode),
+    setAntialiasStrength: (strength: string) =>
+      (editor as { setAntialiasStrength?: (s: string) => void }).setAntialiasStrength?.(strength),
+    setMaxPixelRatio: (v: number) => {
+      editor.maxPixelRatio = v;
+      (editor as { applyAntialiasing?: () => void }).applyAntialiasing?.();
+      return editor.maxPixelRatio;
+    },
+    getRendererState: () => {
+      const probe = (editor as { getSceneLookProbe?: () => Record<string, unknown> }).getSceneLookProbe?.() ?? {};
+      const r = (editor as { renderer?: { getContext?: () => WebGL2RenderingContext; getPixelRatio?: () => number } })
+        .renderer;
+      const c = (document.querySelector("canvas.view-canvas") || document.querySelector("canvas")) as HTMLCanvasElement | null;
+      const rect = c?.getBoundingClientRect();
+      const gl = (c?.getContext("webgl2") || c?.getContext("webgl")) as WebGLRenderingContext | null;
+      return {
+        composerSamples: (probe as { composerSamples?: number }).composerSamples ?? null,
+        pixelRatio: r?.getPixelRatio?.() ?? null,
+        antialiasStrength: (probe as { antialiasStrength?: string }).antialiasStrength ?? null,
+        gtao: (probe as { gtao?: boolean }).gtao ?? null,
+        glSamples: gl ? gl.getParameter(gl.SAMPLES) : null,
+        backing: c ? { w: (c as HTMLCanvasElement).width, h: (c as HTMLCanvasElement).height } : null,
+        css: rect ? { w: Math.round(rect.width), h: Math.round(rect.height) } : null
+      };
+    },
+    syncRenderPixelRatio: () => (editor as { syncRenderPixelRatio?: () => void }).syncRenderPixelRatio?.(),
+    /**
+     * QA：注入假的单帧渲染耗时（ms），用于在快显卡上验证展示模式自适应降档链路。
+     * 传 0 / 负数关闭。仅在桌面展示模式的自适应判据里生效，不影响真实渲染。
+     */
+    setQaFakeRenderMs: (v: number) => {
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+        (window as any).__qaFakeRenderMs = v;
+      } else {
+        delete (window as any).__qaFakeRenderMs;
+      }
+      return (window as any).__qaFakeRenderMs ?? null;
+    },
     jumpToChapterId: (id: string) => {
       const ch =
         editor.presentationNavChapters.find((c: { id: string }) => c.id === id) ??
@@ -144,6 +196,44 @@ if (import.meta.env.DEV) {
     getPlaybackSession: () => ({ ...editor.presentationPlaybackSession }),
     getPresentationModelState: (modelId: string) => editor.getPresentationModelState(modelId),
     getScenePoseDigest: () => editor.getScenePoseDigest?.() ?? null,
+    getPoseHashAll: () => (editor as { getPoseHashAll?: () => unknown }).getPoseHashAll?.() ?? null,
+    getChapterSyncProbe: () => (editor as { getChapterSyncProbe?: () => unknown }).getChapterSyncProbe?.() ?? null,
+    getPlaybackTimelineProbe: (chapterId?: string | null) =>
+      (editor as { getPlaybackTimelineProbe?: (id?: string | null) => unknown }).getPlaybackTimelineProbe?.(chapterId) ?? null,
+    getPlus360GarageDebug: () => editor.getPlus360GarageDebug?.() ?? null,
+    getSceneLookProbe: () => editor.getSceneLookProbe?.() ?? null,
+    getVisibilityAudit: () => editor.getVisibilityAudit?.() ?? null,
+    getChapterParamAudit: (chapterId?: string | null) =>
+      (editor as { getChapterParamAudit?: (id?: string | null) => unknown }).getChapterParamAudit?.(
+        chapterId
+      ) ?? null,
+    getNodeConfigResolve: (chapterId?: string | null) =>
+      (editor as { getNodeConfigResolve?: (id?: string | null) => unknown }).getNodeConfigResolve?.(
+        chapterId
+      ) ?? null,
+    getChapterFxApplyLog: () =>
+      (editor as { getChapterFxApplyLog?: () => unknown }).getChapterFxApplyLog?.() ?? null,
+    getQaFlowLog: () => (editor as { getQaFlowLog?: () => unknown }).getQaFlowLog?.() ?? null,
+    getFramePacingProbe: () => editor.getFramePacingProbe?.() ?? null,
+    resetFramePacingProbe: () => editor.resetFramePacingProbe?.() ?? false,
+    get targetFps() {
+      return editor.targetFps;
+    },
+    setTargetFps: (fps: number) =>
+      (editor as { setTargetFps?: (v: number) => void }).setTargetFps?.(fps),
+    getLineOverlayStats: () => editor.getLineOverlayStats?.() ?? null,
+    getEditorVisualOwners: () =>
+      (editor as { getEditorVisualOwners?: () => unknown }).getEditorVisualOwners?.() ?? null,
+    setLineVisibilityFilter: (mode: string) =>
+      (editor as { setLineVisibilityFilter?: (m: string) => number }).setLineVisibilityFilter?.(mode) ?? -1,
+    getProgramWarmupProbe: () => editor.getProgramWarmupProbe?.() ?? null,
+    getThreeDebug: () => editor.getThreeDebug?.() ?? null,
+    getModelMaterialProbe: () => editor.getModelMaterialProbe?.() ?? null,
+    getCamDebug: () => ({
+      pos: [...(editor.camP ?? [])],
+      tgt: [...(editor.camT ?? [])],
+      fov: editor.camFov ?? null
+    }),
     inspectPlayback: () => {
       const clock = editor.playbackClock as { time?: number; duration?: number; playing?: boolean } | null;
       const activeVideoId = editor.activeVideoId;
@@ -161,6 +251,10 @@ if (import.meta.env.DEV) {
             0
           ),
           hasCamera: !!(ch.clips || []).some((c: { camera?: unknown }) => !!c.camera) || !!ch.camera,
+          cameraTransitionSec:
+            typeof ch.camera?.transitionSec === "number" && ch.camera.transitionSec > 0
+              ? ch.camera.transitionSec
+              : 0.5,
           fillPct: editor.chapterListFillPct(ch),
           modelConfig: (() => {
             const cfgs = ch.modelConfigs || {};
@@ -193,7 +287,31 @@ if (import.meta.env.DEV) {
         selectedRowName: selectedRow?.textContent?.trim() || "",
         lastCut: (window as any).__movieEditorLastCut || null,
         pose: editor.getScenePoseDigest?.() ?? null,
+        paused: !!editor.isUserPlaybackPaused?.(),
+        lastFrameTime: (() => {
+          const id = editor.getActiveChapterIdForUi();
+          const ch = (editor.chapters || []).find((c: { id: string }) => c.id === id);
+          return ch && editor.chapterLastFrameTime ? editor.chapterLastFrameTime(ch) : null;
+        })(),
+        atLastFrame: (() => {
+          const id = editor.getActiveChapterIdForUi();
+          const ch = (editor.chapters || []).find((c: { id: string }) => c.id === id);
+          if (!ch || !editor.chapterLastFrameTime) return false;
+          const last = editor.chapterLastFrameTime(ch);
+          const t = Number(editor.currentTime);
+          return Number.isFinite(t) && Math.abs(t - last) <= 0.08;
+        })(),
+        fillPct: (() => {
+          const id = editor.getActiveChapterIdForUi();
+          const ch = (editor.chapters || []).find((c: { id: string }) => c.id === id);
+          return ch && editor.chapterListFillPct ? editor.chapterListFillPct(ch) : null;
+        })(),
+        videoOnlyMode: !!editor.videoOnlyMode,
+        playbackRate: editor.playbackRate,
+        presentationNavIndex: editor.presentationNavIndex,
+        camera: editor.getCameraTransitionProbe?.() ?? null,
         visAudit: editor.getVisibilityAudit?.() ?? null,
+        look: editor.getSceneLookProbe?.() ?? null,
         vis: (() => {
           const audit = (editor.getVisibilityAudit?.() ?? []) as Array<{
             modelId?: string;
@@ -242,6 +360,7 @@ if (import.meta.env.DEV) {
       readyState: editor.videoEl?.readyState ?? 0
     }),
     loadSceneForEdit: (code: string) => editor.loadSceneForEdit(code),
+    exitPreview: () => editor.exitPreview(),
     openChapterDrawer: () => {
       const btn = document.querySelector(".editor-header [data-testid='open-chapter-drawer']") as HTMLElement | null;
       btn?.click();

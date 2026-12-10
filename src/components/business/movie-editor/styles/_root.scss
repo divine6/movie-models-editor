@@ -221,6 +221,11 @@
     --preview-progress-bottom: 16px;
     --preview-progress-sidebar-gap: 12px;
 
+    .viewport-look-toggle {
+      top: calc(var(--preview-topbar-height) + 12px);
+      right: 16px;
+    }
+
     @media (min-width: 769px) {
       --preview-topbar-height: 56px;
       --preview-pip-top: calc(var(--preview-topbar-height) + 24px);
@@ -1025,6 +1030,12 @@
       transform: none;
       pointer-events: none;
       z-index: 90;
+
+      @media (max-width: 768px) {
+        bottom: auto;
+        height: 100svh;
+        max-height: 100%;
+      }
     }
 
     .view-canvas {

@@ -429,6 +429,22 @@
                 <el-switch v-model="editor.msaaEnabled" size="small" @change="editor.applyAntialiasing" />
               </div>
               <div class="sp-field">
+                <label>几何抗锯齿强度</label>
+                <el-select
+                  v-model="editor.antialiasStrength"
+                  size="small"
+                  @change="editor.setAntialiasStrength"
+                >
+                  <el-option
+                    v-for="opt in editor.ANTIALIAS_STRENGTH_OPTIONS"
+                    :key="opt.value"
+                    :label="opt.label"
+                    :value="opt.value"
+                  />
+                </el-select>
+                <div class="sp-hint sp-hint--inline">{{ antialiasStrengthHint }}</div>
+              </div>
+              <div class="sp-field">
                 <label>渲染采样倍数</label>
                 <div class="sp-aa-presets">
                   <button
@@ -736,6 +752,17 @@
       </div>
     </div>
     <div class="scene-tab-footer">
+      <!-- Plus360 展厅按钮：需求要求默认进入展厅且不展示该按钮（逻辑保留，置 plus360ToggleVisible=false 隐藏） -->
+      <el-button
+        v-if="editor.plus360ToggleVisible"
+        class="sp-look-btn"
+        size="default"
+        :type="editor.plus360LookActive ? 'primary' : 'default'"
+        :loading="editor.plus360LookBusy"
+        @click="editor.togglePlus360Look"
+      >
+        {{ editor.plus360LookActive ? "恢复当前场景" : "Plus360 展厅" }}
+      </el-button>
       <el-button class="sp-reset-btn" size="default" @click="editor.resetSceneSettings">
         {{ $t("OpWeb.Common.Reset", "重置") }}
       </el-button>
@@ -773,6 +800,10 @@ const antialiasRatioPresets = ANTIALIAS_RATIO_PRESETS;
 
 const antialiasingModeHint = computed(
   () => editor.ANTIALIASING_MODE_OPTIONS.find(o => o.value === editor.antialiasingMode)?.hint ?? ""
+);
+
+const antialiasStrengthHint = computed(
+  () => editor.ANTIALIAS_STRENGTH_OPTIONS.find(o => o.value === editor.antialiasStrength)?.hint ?? ""
 );
 
 /**
@@ -1181,9 +1212,12 @@ async function onEnvFileChange(e: Event) {
   box-sizing: border-box;
   display: flex;
   align-items: center;
+  gap: 8px;
 
+  .sp-look-btn,
   .sp-reset-btn {
-    width: 100%;
+    flex: 1;
+    width: auto;
     height: 24px;
     padding: 0 10px;
   }

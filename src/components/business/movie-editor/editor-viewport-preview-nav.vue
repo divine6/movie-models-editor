@@ -5,6 +5,7 @@
       type="button"
       title="上一章"
       :class="{ 'is-disabled': !canPrev }"
+      :disabled="!canPrev"
       :aria-disabled="!canPrev"
       @pointerdown.capture="onPrevPointerDown"
       @click.capture="onPrevClick"
@@ -29,6 +30,7 @@
       type="button"
       title="下一章"
       :class="{ 'is-disabled': !canNext }"
+      :disabled="!canNext"
       :aria-disabled="!canNext"
       @pointerdown.capture="onNextPointerDown"
       @click.capture="onNextClick"
@@ -87,8 +89,17 @@ const canNext = computed(() => {
 let lastNavAt = 0;
 /** 触控已在 pointerdown 处理时，吞掉后续合成 click，防止连跳 */
 let ignoreClickUntil = 0;
+/** 旋转屏幕后短暂忽略触控，避免误触左右键 */
+let ignoreOrientationUntil = 0;
+
+if (typeof window !== "undefined") {
+  window.addEventListener("orientationchange", () => {
+    ignoreOrientationUntil = performance.now() + 700;
+  });
+}
 
 function fireNav(direction: "prev" | "next") {
+  if (performance.now() < ignoreOrientationUntil) return;
   const allowed = direction === "prev" ? canPrev.value : canNext.value;
   if (!allowed) return;
   const now = performance.now();

@@ -17,7 +17,13 @@ function createDeferredStorage(storageKey: string, timeout: number): Pick<Storag
     }
     if (pendingValue === null || pendingValue === lastWrittenValue) return;
     const value = pendingValue;
-    localStorage.setItem(storageKey, value);
+    try {
+      localStorage.setItem(storageKey, value);
+    } catch {
+      // 快照超过配额（如超大项目）时静默降级为“本次不落盘”，
+      // 避免在定时器回调里抛出未捕获的 QuotaExceededError 刷屏。
+    }
+    // 无论成败都视为已处理，防止同一份超限数据反复重试刷屏。
     lastWrittenValue = value;
   };
 

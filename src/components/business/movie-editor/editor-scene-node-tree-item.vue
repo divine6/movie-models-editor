@@ -182,6 +182,11 @@ const isAnimPlaying = computed(() => {
 
 const animFillPct = computed(() => {
   if (props.preview || props.node.type !== "animation") return 0;
+  void editor.currentTime;
+  void editor.clipPlayElapsed;
+  void editor.playbackUiRevision;
+  void editor.totalPlaying;
+  void editor.isPlaying;
   return editor.chapterListFillPct(props.node as SceneAnimationNode);
 });
 

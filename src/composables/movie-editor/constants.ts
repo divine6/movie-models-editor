@@ -42,6 +42,18 @@ export const BOUND_SCENE_CODE_STORAGE_KEY = "movie-editor-bound-scene-code";
 /** 后处理抗锯齿模式（编辑器走 EffectComposer，MSAA 对最终画面几乎无效） */
 export type AntialiasingMode = "none" | "ssaa" | "smaa" | "fxaa";
 
+/** 几何抗锯齿强度：balanced = AO 开启时让出 MSAA；max = 始终占用 MSAA */
+export type AntialiasStrength = "balanced" | "max";
+
+export const ANTIALIAS_STRENGTH_OPTIONS: ReadonlyArray<{
+  value: AntialiasStrength;
+  label: string;
+  hint: string;
+}> = [
+  { value: "balanced", label: "均衡", hint: "AO 开启时让出 MSAA，省显存" },
+  { value: "max", label: "最强", hint: "AO 开启时仍强制 MSAA，几何边缘最干净" }
+];
+
 /** 按模型集 code 隔离场景面板设置，避免多项目互相覆盖 */
 export function getSceneSettingsStorageKey(modelSetCode?: string | null) {
   const code = modelSetCode?.trim();
@@ -116,6 +128,16 @@ export const DEFAULT_SCENE_SETTINGS = {
   msaaEnabled: true,
   /** none | ssaa | smaa | fxaa */
   antialiasingMode: "fxaa" as AntialiasingMode,
+  /**
+   * 几何抗锯齿强度（仅当 `msaaEnabled` 且硬件支持时生效）。
+   * - "max"（默认）：即使 GTAO 开启也强制 Composer MSAA（桌面 4x / 触屏 2x），几何边缘最干净
+   * - "balanced"：GTAO 开启时关闭 Composer MSAA，只靠 SMAA + DPR 抗锯齿（最省显存）
+   *
+   * 背景：three r184 的 GTAOPass 不再读取 readBuffer.samples，MSAA 与 GTAO 已可共存；
+   * 旧版本留下「AO 开启 → samples=0」的兼容分支会让 CAD 高模斜边出现明显阶梯。
+   * 实测：桌面开启 MSAA+GTAO 后 renderMax 26.5ms→21.4ms、rAF p95 不变，成本可忽略。
+   */
+  antialiasStrength: "max" as AntialiasStrength,
   maxPixelRatio: 2,
   targetFps: 30 as TargetFps
 };
@@ -165,9 +187,32 @@ export function getConfiguredRenderSampleRatio(ratio: number): number {
 /** 展示模式像素比上限 */
 export const PRESENTATION_PIXEL_RATIO_CAP = 2;
 
+/**
+ * 高 DPR 屏上的超采样补充倍数。
+ *
+ * 背景（Round 10 实测）：抗锯齿强度按「超采样倍率 = 渲染像素比 / 设备 DPR」排列。
+ * 在同一机位、同一 CSS 窗口下测强边缘的中间色像素占比（= 抗锯齿生效比例）：
+ *
+ *   1.0x 超采样（渲染比 = 设备 DPR）  AA ≈ 10%
+ *   4x MSAA                          AA ≈ 25%
+ *   1.5x 超采样                      AA ≈ 39～65%
+ *
+ * 也就是说在 200% 缩放的屏幕上，「渲染比刚好等于 DPR」等于**零超采样**，
+ * 这是锯齿感最强的配置；而旧公式 `min(dpr, 2)` 恰好总把渲染比压到设备 DPR，
+ * 让高 DPR 屏永远拿不到超采样。
+ *
+ * 这里把用户选择的档位理解为「最低倍率」，在高 DPR 屏上再乘一个上限倍数，
+ * 至少保证 1.5x 超采样；总倍率仍受 RENDER_PIXEL_RATIO_MAX_EDITOR 封顶。
+ */
+export const HIGH_DPI_SUPERSAMPLE_BONUS = 1.5;
+
 /** 编辑器模式：后处理 + 配置档位 */
 export function resolveEditorRenderPixelRatio(ratio: number): number {
   const tier = normalizeAntialiasRatio(ratio);
   const dpr = getDevicePixelRatio();
-  return Math.min(Math.max(tier, Math.min(dpr, 2)), RENDER_PIXEL_RATIO_MAX_EDITOR);
+  // 第一项：保留旧行为（低 DPR 屏上档位即超采样倍率，例如 dpr=1 + 2x 档 = 2x 超采样）。
+  const legacy = Math.max(tier, Math.min(dpr, 2));
+  // 第二项：高 DPR 屏上按设备 DPR 给足 1.5x 超采样，正是旧公式被 min(dpr,2) 抹掉的部分。
+  const quality = Math.max(legacy, dpr * HIGH_DPI_SUPERSAMPLE_BONUS);
+  return Math.min(quality, RENDER_PIXEL_RATIO_MAX_EDITOR);
 }

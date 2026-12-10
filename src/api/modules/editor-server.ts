@@ -156,12 +156,31 @@ export function rewireEditorFrontendHost(url: string) {
   }
 }
 
+function frontendBundledAssetPath(path: string): string | null {
+  const p = (path.startsWith("/") ? path : `/${path}`).split(/[?#]/)[0];
+  if (
+    p.startsWith("/e2e/") ||
+    p.startsWith("/hdr/") ||
+    p.startsWith("/movies/") ||
+    p.startsWith("/draco/") ||
+    p.startsWith("/looks/")
+  ) {
+    return p;
+  }
+  // 仓库 models/ 下的环境贴图由 Vite 插件映射为 /models/*.hdr，不是 editor-api
+  if (p.startsWith("/models/") && /\.(hdr|exr)$/i.test(p)) return p;
+  return null;
+}
+
 export function resolveAssetUrl(path: string) {
   if (!path) return "";
   // 本地临时地址不可走服务端代理
   if (isTransientMediaUrl(path)) return unwrapTransientMediaUrl(path);
-  // 前端 public 静态资源（E2E fixture 等）保持同源，勿拼到 editor-api
-  if (path.startsWith("/e2e/")) return path;
+  const bundled = frontendBundledAssetPath(path);
+  if (bundled) {
+    const base = publicPathBase();
+    return base ? `${base}${bundled}` : bundled;
+  }
 
   const normalizeLegacyPath = (pathname: string) => {
     let p = pathname.startsWith("/") ? pathname : `/${pathname}`;

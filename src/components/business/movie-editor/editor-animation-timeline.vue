@@ -517,12 +517,20 @@ watch(
   () => unref(editor.selectedChapterId),
   id => {
     if (!id) return;
-    // applyChapter 已 uiOnly 同步；组件挂载时若再 sync 一次会重复 seal + 扫片段
+    // applyChapter 已钉住 clip id；组件挂载时若再 sync 一次会重复 seal + 扫片段（暂停点选卡 0.6s+）
     if (unref(editor.activeAnimClipId) && editor.getActiveAnimationClip()) return;
-    requestAnimationFrame(() => {
+    const run = () => {
       if (unref(editor.selectedChapterId) !== id) return;
+      if (unref(editor.activeAnimClipId) && editor.getActiveAnimationClip()) return;
+      // 运镜进行中：同步片段会触发大列表重渲染（patchBlockChildren），让到运镜结束后再同步，
+      // 避免「切动画运镜到某一段突然顿一下」。
+      if (unref(editor.isCameraTransitioning)) {
+        window.setTimeout(run, 300);
+        return;
+      }
       editor.syncAnimClipsForSelectedChapter({ uiOnly: true });
-    });
+    };
+    window.setTimeout(run, 800);
   }
 );
 

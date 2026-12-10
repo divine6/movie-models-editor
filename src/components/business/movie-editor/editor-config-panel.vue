@@ -17,7 +17,9 @@
       >
         {{ $t("OpWeb.Editor.TabSubtitle", "字幕") }}
       </button>
+      <!-- 场景 Tab 按钮：需求要求隐藏（不删除，s4 可恢复）；面板与全部逻辑保留 -->
       <button
+        v-show="SHOW_SCENE_TAB"
         class="right-tab"
         :class="{ active: editor.rightTab === 'scene' }"
         type="button"
@@ -137,6 +139,9 @@ import { useTranslate } from "@/hooks/useTranslate";
 
 const editor = useMovieEditorContext();
 const $t = useTranslate();
+
+/** 场景 Tab 按钮显隐开关：需求要求隐藏入口（置 false 隐藏，改回 true 即可恢复，面板本身不删） */
+const SHOW_SCENE_TAB = false;
 
 /** 动画片段编辑态：右下角章节默认外观与左侧片段外观重复，隐藏 */
 const isAnimClipEditing = computed(() => {

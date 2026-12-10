@@ -137,7 +137,11 @@ const activeChapterLabel = computed(() => {
   void editor.presentationUiRevision;
   void editor.isPlaying;
   if (editor.viewOnly || editor.isPreviewMode) {
-    const idx = editor.currentChapterIdx;
+    const activeId = editor.getActiveChapterIdForUi();
+    if (activeId) {
+      return editor.chapters.find(ch => ch.id === activeId)?.name ?? "";
+    }
+    const idx = editor.presentationTimelineChapterIdx ?? editor.currentChapterIdx;
     if (idx >= 0) return editor.timelineChapters[idx]?.name ?? "";
     return "";
   }

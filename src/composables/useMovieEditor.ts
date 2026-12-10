@@ -48,6 +48,7 @@ import {
 } from "@/api/modules/editor-server";
 import {
   ANTIALIASING_MODE_OPTIONS,
+  ANTIALIAS_STRENGTH_OPTIONS,
   CHAPTER_END_EPS,
   CHAPTER_TIME_EPS,
   DEFAULT_ANIMATION_NODE_DURATION,
@@ -60,6 +61,7 @@ import {
   DEFAULT_SCENE_SETTINGS,
   EASING_LIST,
   getBoundSceneCodeStorageKey,
+  getDevicePixelRatio,
   getSceneSettingsStorageKey,
   PLAYBACK_RATES,
   SCENE_SETTINGS_STORAGE_KEY,
@@ -72,6 +74,7 @@ import {
   TONE_MAPPING_MAP,
   TONE_MAPPING_OPTIONS,
   type AntialiasingMode,
+  type AntialiasStrength,
   type TargetFps
 } from "@/composables/movie-editor/constants";
 export { MOVIE_EDITOR_KEY } from "@/composables/movie-editor/keys";
@@ -127,7 +130,6 @@ import {
   logPlaybackReproChecklist,
   mapPool,
   markPlaybackDiag,
-  MOBILE_PRESENTATION_DPR_SOFT_CAP,
   resolvePlaybackClock,
   scheduleWarmVideoSrcs,
   warmVideoSrc,
@@ -176,7 +178,7 @@ import {
   getRootNodes,
   resolveActiveAnimationAtTime
 } from "@/utils/sceneNodeTree";
-import { isCoarsePointerDevice, withVideoPosterFragment } from "@/utils/device";
+import { isCoarsePointerDevice, isMobilePresentationDevice, withVideoPosterFragment } from "@/utils/device";
 import {
   type Chapter,
   type Model,
@@ -223,14 +225,37 @@ import {
 import { createViewportGrid, disposeViewportGrid } from "@/utils/three/viewportGrid";
 import { createViewportEnvironment, disposeViewportEnvironment } from "@/utils/three/viewportEnvironment";
 import { createEnvReflectionProbe, type EnvReflectionProbe } from "@/utils/three/envReflectionProbe";
+import {
+  PLUS360_ENV_INTENSITY,
+  PLUS360_TONE_MAPPING,
+  PLUS360_TONE_MAPPING_EXPOSURE,
+  bakePlus360Pmrem,
+  bindPlus360ModelIbl,
+  bindPlus360ShadowCasters,
+  configurePlus360Shadows,
+  createPlus360LookGroup,
+  disposePlus360LookGroup,
+  layoutPlus360Look,
+  loadPlus360Assets,
+  resetPlus360SpecCache,
+  getPlus360SpecDebug,
+  syncPlus360MotionSpec,
+  framePlus360Camera,
+  getPlus360FogRange,
+  getPlus360OrbitLimits,
+  clampPlus360CameraPose,
+  syncPlus360CameraLight,
+  type Plus360LookRoot
+} from "@/utils/three/plus360Look";
 import { applyMeshTextureQuality, resolvePresentationPixelRatio } from "@/utils/three/presentationQuality";
+import { detectGpuTierProfile, probeMaxTextureSize, type GpuTierProfile } from "@/utils/three/gpuTier";
 import {
   applyGltfSpecularGlassReflection,
   clearBoundSceneEnvMaps,
   prepareGltfMaterials,
+  restoreGltfMaterialBases,
   updateGltfMaterialBaseOverrides
 } from "@/utils/three/gltfMaterials";
-import { detectGpuTierProfile, type GpuTierProfile } from "@/utils/three/gpuTier";
 import { toastShow } from "@/utils/toast";
 
 export { TONE_MAPPING_OPTIONS };
@@ -248,7 +273,7 @@ export function useMovieEditor() {
   const currentTime = ref(0);
   const duration = ref(0);
   const isPlaying = ref(false);
-  type PresentationPlaybackPhase = "paused" | "playing" | "seeking" | "ended" | "blocked";
+  type PresentationPlaybackPhase = "paused" | "playing" | "seeking" | "ended" | "blocked" | "idle";
   type PresentationPlaybackIntent = "play" | "pause";
   type PresentationPlaybackSession = {
     phase: PresentationPlaybackPhase;
@@ -441,6 +466,18 @@ export function useMovieEditor() {
   let wallclockVisualClipId: string | null = null;
   /** 播放中用户拖拽过视口：停止强制运镜，允许自由旋转 */
   let playbackCameraUserOverride = false;
+  /** 本帧已由片段运镜写过镜头：禁止 OrbitControls 阻尼把镜头拽回去 */
+  let clipCameraAppliedThisFrame = false;
+  /** 片段运镜仍在插值：手机端必须每帧出画，否则 30fps 在 90Hz 屏上会抖 */
+  let clipCameraMovingThisFrame = false;
+  /** OrbitControls 阻尼 / 夹笼导致的本帧镜头位移，供 GTAO 运镜淡出使用 */
+  let cameraPoseMovedThisFrame = false;
+  let lastClipCameraId: string | null = null;
+  let clipPlayCameraOrigin: {
+    position: [number, number, number];
+    target: [number, number, number];
+    fov: number;
+  } | null = null;
   /** 大体量轮廓/线框异步重建令牌 */
   let visualRebuildGeneration = 0;
   const pendingVisualRebuildOwners = new Map<string, number>();
@@ -451,6 +488,19 @@ export function useMovieEditor() {
   /** 上一章已套到场景上的 clip 目标，切章时必须还原，否则模型会叠在一起 */
   let lastPlaybackAppliedChapterId: string | null = null;
   let lastPlaybackAppliedKeys: string[] = [];
+  /** 已按本章 nodeConfigs 套用的外观（描边/线框/高亮）签名，避免同章重复重建 */
+  let chapterFxAppliedSignature = "";
+  /** 播放热路径：按模型记录上一章 nodeConfigs 外观 owner，避免全章节扫描清残留 */
+  const playbackFxOwnersByModel = new Map<string, Set<string>>();
+  /** QA：记录每次 applyChapterNodeAppearance 的判定，用于定位「播到本章外观没生效 / 混用别的节点参数」 */
+  const qaFxApplyLog: Array<Record<string, unknown>> = [];
+  /** QA：播放热路径阶段日志（切章→显隐→片段外观），定位「播到本章参数没执行」 */
+  const qaFlowLog: Array<Record<string, unknown>> = [];
+  const qaFlow = (kind: string, payload?: Record<string, unknown>) => {
+    qaFlowLog.push({ at: Date.now(), kind, ...(payload || {}) });
+    if (qaFlowLog.length > 800) qaFlowLog.shift();
+  };
+  let lastPlaybackVisChapterId = "";
   /** 诊断：当前日志片段与上一帧时间 */
   let wallclockDebugClipId: string | null = null;
   let wallclockDebugLastNow = 0;
@@ -473,6 +523,8 @@ export function useMovieEditor() {
   let presentationExpectPlaying = false;
   /** 用户显式暂停：忽略 seek/ended 触发的误 play */
   let presentationUserWantsPaused = false;
+  /** 编辑器用户点了暂停：seek/seeked/残留 keepPlaying 都不得把视频再拉起来 */
+  let editorUserWantsPaused = true;
   let presentationResumeTimer: ReturnType<typeof setTimeout> | null = null;
   const chapterNavLock = ref(false);
   const isCameraTransitioning = ref(false);
@@ -491,6 +543,28 @@ export function useMovieEditor() {
   let presentationManualNavUntil = 0;
   /** 展示态 seek 目标：媒体未落点前禁止用 video.currentTime 回刷进度/动画 */
   let presentationSeekTargetTime: number | null = null;
+  /** 交互跳转到另一时刻（不是原地续播）：未落点前跟目标姿态，禁止用旧时钟覆盖 */
+  let playbackJumpSeekPending = false;
+  /** 编辑态播放中手动切章后短时间钉住目标章，避免旧时钟回刷导致外观/运镜串章 */
+  let editPlaybackManualCutUntil = 0;
+  /** 切章后延迟对齐 PIP 媒体，避免和 3D 提交抢同一帧 */
+  let deferredMediaSeekTimer = 0;
+  let deferredMediaSeekGen = 0;
+  /**
+   * 播放中切章：3D 用墙钟从目标时刻往前走，不跟 video.seeking 一起冻 2–3 秒。
+   * 视频在后台 seek；落点后若落后则一次追到墙钟，禁止把动画倒回段首。
+   */
+  let playThroughClock: {
+    time: number;
+    lastNow: number;
+    origin: number;
+    catchUpSent: boolean;
+  lastVideoTime: number | null;
+  stableTicks: number;
+  lastCatchUpAt: number;
+  } | null = null;
+  /** 播放切章后短时间禁止整树 rebuildOutline（否则主线程卡 1–2s，动画要等 seek 才动） */
+  let skipHeavyMeshResyncUntil = 0;
   let lastPresentationAutoSwitchChapterId: string | null = null;
   let lastPresentationPlaybackChapterId: string | null = null;
   /** 片尾 UI 已同步过一次，避免每帧 resolve */
@@ -601,8 +675,32 @@ export function useMovieEditor() {
   const gridSize = ref(DEFAULT_SCENE_SETTINGS.gridSize);
   const gridDivisions = ref(DEFAULT_SCENE_SETTINGS.gridDivisions);
   const gridHeight = ref(DEFAULT_SCENE_SETTINGS.gridHeight);
+  const plus360LookActive = ref(false);
+  const plus360LookBusy = ref(false);
+  /**
+   * 需求：场景背景默认显示 Plus360 展厅（编辑 / 预览 / 电脑端展示 / 手机端展示一致）。
+   * 同时不展示「Plus360 展厅」切换按钮 —— 置为 false 即隐藏按钮但保留全部逻辑，
+   * 后续需要还原入口时改为 true 即可。
+   */
+  const plus360ToggleVisible = false;
+  let plus360LookRoot: Plus360LookRoot | null = null;
+  let plus360Cube: THREE.CubeTexture | null = null;
+  let plus360Pmrem: THREE.Texture | null = null;
+  let plus360LookGen = 0;
+  /** 默认展厅：已套用标记 / 等待场景就绪的轮询定时器 / 用户是否手动切换过 */
+  let plus360DefaultDone = false;
+  let plus360DefaultTimer: number | null = null;
+  let plus360UserToggled = false;
+  let plus360ViewBackup: {
+    position: THREE.Vector3;
+    target: THREE.Vector3;
+    minDistance: number;
+    maxDistance: number;
+    fov: number;
+  } | null = null;
   const msaaEnabled = ref(DEFAULT_SCENE_SETTINGS.msaaEnabled);
   const antialiasingMode = ref<AntialiasingMode>(DEFAULT_SCENE_SETTINGS.antialiasingMode);
+  const antialiasStrength = ref<AntialiasStrength>(DEFAULT_SCENE_SETTINGS.antialiasStrength);
   const maxPixelRatio = ref(DEFAULT_SCENE_SETTINGS.maxPixelRatio);
   /** 当前实际生效的渲染像素比（切换 2/4/8 后可在面板查看） */
   const effectiveRenderPixelRatio = ref(DEFAULT_SCENE_SETTINGS.maxPixelRatio);
@@ -612,6 +710,23 @@ export function useMovieEditor() {
   let lastOverlaySyncAt = 0;
   let viewportFpsAccumMs = 0;
   let viewportFpsFrameCount = 0;
+  /**
+   * QA only：记录真实出画间隔（present interval，毫秒），用于量化「一顿一顿」（judder）。
+   * 只保留最近 360 次出画，不参与任何渲染逻辑。
+   */
+  const qaPresentIntervals: number[] = [];
+  /** QA only：被 targetFps 节流挡掉的 rAF 次数（用于区分「节流」与「渲染太慢」）。 */
+  let qaThrottleSkips = 0;
+  let qaRafTicks = 0;
+  /**
+   * QA only：切章重同步计数。若「同一视频播放中每帧都在换章」，会看到这两个计数
+   * 疯狂增长，同时画面出现模型反复显隐（一闪一闪）与主线程卡死。
+   */
+  let qaChapterSwitchCount = 0;
+  let qaHeavyResyncCount = 0;
+  let qaVisibilityApplyCount = 0;
+  let qaCameraSnapCount = 0;
+  let qaLastSwitchChapterIds: string[] = [];
   // Picking behavior
   const pickOnlyVisible = ref(true); // when true, raycast ignores invisible objects
   const camP = reactive([...DEFAULT_CAMERA.position]);
@@ -729,8 +844,9 @@ export function useMovieEditor() {
   const presentationDisplayPlaying = computed(
     () =>
       presentationPlaybackSession.intent === "play" &&
-      (presentationPlaybackSession.phase === "playing" ||
-        presentationPlaybackSession.phase === "seeking")
+      presentationPlaybackSession.phase !== "paused" &&
+      presentationPlaybackSession.phase !== "ended" &&
+      presentationPlaybackSession.phase !== "idle"
   );
   /** 进度条 / 播放按钮唯一时钟（展示 session / 编辑 video / 墙钟 wall） */
   const playbackClock = computed(() =>
@@ -907,9 +1023,7 @@ export function useMovieEditor() {
   const selModelNode = computed(() => {
     hierarchyRevision.value;
     if (!selModelId.value || !selModelNodeId.value) return null;
-    const tree = modelHierarchies[selModelId.value];
-    if (!tree) return null;
-    return findHierarchyNode(tree, selModelNodeId.value);
+    return findHierarchyNodeCached(selModelId.value, selModelNodeId.value);
   });
   // 模型列表显示全局 models（参考 MovieModelEditor 策略）
   const chapterModels = computed(() => models.value);
@@ -1046,7 +1160,7 @@ export function useMovieEditor() {
     scene.background = bgColor;
     scene.fog = new THREE.Fog(bgColor.getHex(), SCENE_FOG_NEAR, SCENE_FOG_FAR);
 
-    camera = new THREE.PerspectiveCamera(50, w / Math.max(h, 1), 0.1, 200);
+    camera = new THREE.PerspectiveCamera(50, w / Math.max(h, 1), 0.08, 80);
     camera.position.set(...DEFAULT_CAMERA.position);
 
     // 热更新/重复初始化前先释放旧上下文，避免浏览器触发 “context loss blocked”
@@ -1075,6 +1189,7 @@ export function useMovieEditor() {
       new THREE.WebGLRenderer({
         canvas: canvasEl.value!,
         antialias,
+        precision: "highp",
         // 手机用 default，high-performance 在部分机型更容易触发 context loss
         powerPreference: coarse ? "default" : "high-performance",
         alpha: false,
@@ -1083,7 +1198,8 @@ export function useMovieEditor() {
       });
 
     try {
-      renderer = makeRenderer(true);
+      // 走 EffectComposer 时画布 MSAA 几乎不作用在 3D 场景上，手机开着只会多占显存发热
+      renderer = makeRenderer(!coarse);
     } catch (e) {
       console.warn("[movie-editor] WebGL antialias init failed, retry without antialias", e);
       try {
@@ -1680,6 +1796,14 @@ export function useMovieEditor() {
 
     controls.minDistance = minOrbit;
     controls.maxDistance = maxOrbit;
+    if (plus360LookActive.value && plus360LookRoot) {
+      const box = new THREE.Box3();
+      meshes.forEach(group => box.expandByObject(group));
+      const limits = getPlus360OrbitLimits(plus360LookRoot, box);
+      controls.minDistance = limits.minDistance;
+      controls.maxDistance = limits.maxDistance;
+      maxOrbit = limits.maxDistance;
+    }
 
     if (camera) {
       const target = controls.target;
@@ -1881,7 +2005,8 @@ export function useMovieEditor() {
       runtime.gizmo.visible = visible;
     }
     if (envReflectionProbe) {
-      envReflectionProbe.group.visible = visible && envReflectionSphereVisible.value;
+      envReflectionProbe.group.visible =
+        visible && envReflectionSphereVisible.value && !plus360LookActive.value;
     }
     if (!visible) {
       hideAllPivotHelpers();
@@ -1948,6 +2073,7 @@ export function useMovieEditor() {
       }
     }
     syncEditorGizmosVisibility();
+    if (plus360LookActive.value) sceneLightsGroup.visible = false;
   }
 
   let sceneLightsPinnedFromSettings = false;
@@ -1998,6 +2124,15 @@ export function useMovieEditor() {
 
   function applySceneLights() {
     syncSceneLights();
+    // 灯光位姿/方向变化后，重新贴合阴影相机到模型，避免阴影偏移/出框
+    if (shadowEnabled.value && renderer?.shadowMap?.enabled) {
+      for (const runtime of sceneLightRuntimes.values()) {
+        const light = runtime.light;
+        if (light instanceof THREE.DirectionalLight && light.castShadow) {
+          fitShadowCameraToScene(light, runtime);
+        }
+      }
+    }
     // 拖动灯光滑块：同步灯光；applyShadow 仅在贴图结构变化时重建，避免闪屏
     applyShadow();
   }
@@ -2006,6 +2141,88 @@ export function useMovieEditor() {
     if (groundMesh?.material && "opacity" in groundMesh.material) {
       (groundMesh.material as THREE.ShadowMaterial).opacity = shadowIntensity.value * 0.5;
     }
+  }
+
+  /**
+   * 让平行光的阴影相机贴合「模型 + 地面投影阴影」范围：
+   * - 原先 ±15 的固定正交锥（30 单位）对 ~2.7 单位的柜体过大，阴影贴图分辨率被浪费，阴影发糊/块状。
+   * - 之前只贴模型包围盒，斜向光会把阴影斜投到地面、超出锥体被裁掉，导致阴影不完整。
+   * - 现在把模型 AABB 的 8 个角沿光方向投影到地面，一并纳入锥体，阴影完整且贴图分辨率充分利用。
+   * 不移动 light 位置/方向：平行光方向与配置保持一致。
+   */
+  function fitShadowCameraToScene(light: THREE.DirectionalLight, _runtime: SceneLightRuntime) {
+    if (!scene || !renderer) return;
+    scene.updateMatrixWorld(true);
+
+    const box = new THREE.Box3();
+    meshes.forEach(root => {
+      if (root.visible) box.expandByObject(root);
+    });
+    if (box.isEmpty()) {
+      box.setFromCenterAndSize(new THREE.Vector3(0, 1, 0), new THREE.Vector3(4, 4, 4));
+    }
+
+    const lightWorld = new THREE.Vector3();
+    light.getWorldPosition(lightWorld);
+    const targetWorld = new THREE.Vector3();
+    light.target.getWorldPosition(targetWorld);
+    const dir = new THREE.Vector3().subVectors(targetWorld, lightWorld);
+    if (dir.lengthSq() < 1e-8) dir.set(0, -1, 0);
+    dir.normalize();
+
+    const groundY = gridHeight.value || 0;
+
+    // 待覆盖点：模型 AABB 8 角 + 沿光方向投影到地面的点
+    const pts: THREE.Vector3[] = [];
+    for (const px of [box.min.x, box.max.x]) {
+      for (const py of [box.min.y, box.max.y]) {
+        for (const pz of [box.min.z, box.max.z]) {
+          pts.push(new THREE.Vector3(px, py, pz));
+          if (Math.abs(dir.y) > 1e-4) {
+            const t = (groundY - py) / dir.y;
+            if (t > 0) {
+              pts.push(new THREE.Vector3(px + dir.x * t, groundY, pz + dir.z * t));
+            }
+          }
+        }
+      }
+    }
+
+    // 用阴影相机自身的方向（与 THREE 渲染时一致）：放到 light 位置、看向 target
+    const cam = light.shadow.camera;
+    const savedPos = cam.position.clone();
+    const savedQuat = cam.quaternion.clone();
+    cam.position.copy(lightWorld);
+    cam.lookAt(targetWorld);
+    cam.updateMatrixWorld(true);
+    const inv = cam.matrixWorldInverse;
+
+    let minX = Infinity, maxX = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+    let minZ = Infinity, maxZ = -Infinity;
+    for (const p of pts) {
+      const v = p.clone().applyMatrix4(inv);
+      if (v.x < minX) minX = v.x;
+      if (v.x > maxX) maxX = v.x;
+      if (v.y < minY) minY = v.y;
+      if (v.y > maxY) maxY = v.y;
+      if (v.z < minZ) minZ = v.z;
+      if (v.z > maxZ) maxZ = v.z;
+    }
+    cam.position.copy(savedPos);
+    cam.quaternion.copy(savedQuat);
+    cam.updateMatrixWorld(true);
+
+    // 少量余量，覆盖动画过程中部件的位移
+    const pad = 0.6;
+    cam.left = minX - pad;
+    cam.right = maxX + pad;
+    cam.top = maxY + pad;
+    cam.bottom = minY - pad;
+    // 相机空间前方为 -Z；可见范围是 [-far, -near]
+    cam.near = Math.max(0.05, -maxZ - 1);
+    cam.far = -minZ + 1;
+    cam.updateProjectionMatrix();
   }
 
   let lastShadowRebuildKey = "";
@@ -2025,6 +2242,21 @@ export function useMovieEditor() {
     ].join(";");
     const needsRebuild = rebuildKey !== lastShadowRebuildKey;
     lastShadowRebuildKey = rebuildKey;
+
+    if (plus360LookActive.value) {
+      if (groundMesh) groundMesh.visible = false;
+      if (plus360LookRoot) {
+        const box = new THREE.Box3();
+        meshes.forEach(root => {
+          if (root.visible) box.expandByObject(root);
+        });
+        if (box.isEmpty()) box.setFromCenterAndSize(new THREE.Vector3(0, 1, 0), new THREE.Vector3(2, 2, 2));
+        configurePlus360Shadows(plus360LookRoot, renderer, box, gridHeight.value);
+        meshes.forEach(root => bindPlus360ShadowCasters(root));
+      }
+      scheduleSaveSettings();
+      return;
+    }
 
     renderer.shadowMap.enabled = shadowEnabled.value;
     if (needsRebuild) {
@@ -2059,13 +2291,7 @@ export function useMovieEditor() {
           light.shadow.mapSize.set(shadowMapSize.value, shadowMapSize.value);
           light.shadow.bias = shadowBias.value;
           light.shadow.normalBias = shadowNormalBias.value;
-          light.shadow.camera.near = 0.5;
-          light.shadow.camera.far = 60;
-          light.shadow.camera.left = -15;
-          light.shadow.camera.right = 15;
-          light.shadow.camera.top = 15;
-          light.shadow.camera.bottom = -15;
-          light.shadow.camera.updateProjectionMatrix();
+          fitShadowCameraToScene(light, runtime);
           // 仅在贴图尺寸/类型等真正变化时丢弃旧 shadow map
           if (light.shadow.map) {
             light.shadow.map.dispose();
@@ -2089,6 +2315,7 @@ export function useMovieEditor() {
     } else if (groundMesh && groundMesh.parent) {
       scene.remove(groundMesh);
     }
+    if (plus360LookActive.value && groundMesh) groundMesh.visible = false;
 
     if (needsRebuild) {
       meshes.forEach(m => {
@@ -2150,8 +2377,226 @@ export function useMovieEditor() {
     return raw;
   }
 
+  function layoutPlus360LookFromScene() {
+    if (!plus360LookRoot || !scene) return;
+    const box = new THREE.Box3();
+    meshes.forEach(group => box.expandByObject(group));
+    layoutPlus360Look(plus360LookRoot, box, gridHeight.value);
+    if (controls) {
+      const limits = getPlus360OrbitLimits(plus360LookRoot, box);
+      controls.minDistance = limits.minDistance;
+      controls.maxDistance = limits.maxDistance;
+    }
+  }
+
+  function framePlus360ViewOnce() {
+    if (!plus360LookRoot || !camera || !controls) return;
+    const box = new THREE.Box3();
+    meshes.forEach(group => box.expandByObject(group));
+    if (!plus360ViewBackup) {
+      plus360ViewBackup = {
+        position: camera.position.clone(),
+        target: controls.target.clone(),
+        minDistance: controls.minDistance,
+        maxDistance: controls.maxDistance,
+        fov: camera.fov
+      };
+    }
+    framePlus360Camera(camera, controls.target, plus360LookRoot, box, gridHeight.value);
+    controls.update();
+    requestViewportRender();
+  }
+
+  function applyPlus360LookOverrides() {
+    if (!plus360LookActive.value || !scene || !renderer) return;
+    // 目标站：clearColor 为纯黑（renderer.getClearColor()=[0,0,0]），scene.background=null。
+    // 画面顶部是远端墙体（灰），中部是透过开敞侧墙露出的纯黑背景，底部是亮地板。
+    scene.background = null;
+    scene.environment = plus360Pmrem ?? plus360Cube;
+    scene.environmentIntensity = PLUS360_ENV_INTENSITY;
+    scene.environmentRotation.set(0, 0, 0);
+    renderer.setClearColor(0x000000, 1);
+    renderer.toneMapping = PLUS360_TONE_MAPPING;
+    renderer.toneMappingExposure = PLUS360_TONE_MAPPING_EXPOSURE;
+    if (gridHelper) gridHelper.visible = false;
+    if (groundMesh) groundMesh.visible = false;
+    if (sceneLightsGroup) sceneLightsGroup.visible = false;
+    if (ambientLight) ambientLight.intensity = 0;
+    if (envReflectionProbe) envReflectionProbe.group.visible = false;
+    if (gtaoPass) gtaoPass.enabled = false;
+    if (bloomPass) bloomPass.enabled = false;
+    if (colorPass) colorPass.enabled = false;
+    if (hueSatPass) hueSatPass.enabled = false;
+    if (brightContrastPass) brightContrastPass.enabled = false;
+    syncAntialiasingPasses();
+    if (plus360LookRoot) {
+      plus360LookRoot.visible = true;
+      layoutPlus360LookFromScene();
+      const box = new THREE.Box3();
+      meshes.forEach(root => {
+        if (root.visible) box.expandByObject(root);
+      });
+      if (box.isEmpty()) box.setFromCenterAndSize(new THREE.Vector3(0, 1, 0), new THREE.Vector3(2, 2, 2));
+      const fogRange = getPlus360FogRange(plus360LookRoot, box);
+      if (fogRange) {
+        if (!(scene.fog instanceof THREE.Fog)) scene.fog = new THREE.Fog(0x000000, fogRange.near, fogRange.far);
+        else {
+          scene.fog.color.set(0x000000);
+          scene.fog.near = fogRange.near;
+          scene.fog.far = fogRange.far;
+        }
+      } else {
+        scene.fog = null;
+      }
+      configurePlus360Shadows(plus360LookRoot, renderer, box, gridHeight.value);
+      meshes.forEach(root => bindPlus360ShadowCasters(root));
+      if (camera) syncPlus360CameraLight(plus360LookRoot, camera);
+    }
+    requestViewportRender();
+  }
+
+  function applyPlus360ModelEnv() {
+    const envTex = plus360Pmrem ?? plus360Cube ?? scene?.environment ?? null;
+    resetPlus360SpecCache();
+    meshes.forEach(root => {
+      bindPlus360ModelIbl(root, envTex as THREE.Texture | null, PLUS360_ENV_INTENSITY, plus360Cube);
+      bindPlus360ShadowCasters(root);
+    });
+  }
+
+  async function enablePlus360Look() {
+    if (plus360LookActive.value || plus360LookBusy.value) return;
+    const gen = ++plus360LookGen;
+    plus360LookBusy.value = true;
+    try {
+      const assets = await loadPlus360Assets();
+      if (gen !== plus360LookGen || !editorAlive || !scene || !renderer) return;
+      plus360Cube = assets.cube;
+      plus360Pmrem = bakePlus360Pmrem(renderer, assets.cube);
+      if (plus360LookRoot) {
+        disposePlus360LookGroup(plus360LookRoot);
+        plus360LookRoot = null;
+      }
+      plus360LookRoot = createPlus360LookGroup(assets);
+      scene.add(plus360LookRoot);
+      plus360LookActive.value = true;
+      applyPlus360LookOverrides();
+      applyPlus360ModelEnv();
+      framePlus360ViewOnce();
+    } catch (e) {
+      console.warn("Plus360 look failed", e);
+      toastShow("展厅环境加载失败", "error");
+    } finally {
+      if (gen === plus360LookGen) plus360LookBusy.value = false;
+    }
+  }
+
+  function disablePlus360Look() {
+    plus360LookGen++;
+    plus360LookBusy.value = false;
+    plus360LookActive.value = false;
+    if (plus360LookRoot) plus360LookRoot.visible = false;
+    if (plus360ViewBackup && camera && controls) {
+      camera.position.copy(plus360ViewBackup.position);
+      controls.target.copy(plus360ViewBackup.target);
+      controls.minDistance = plus360ViewBackup.minDistance;
+      controls.maxDistance = plus360ViewBackup.maxDistance;
+      camera.fov = plus360ViewBackup.fov;
+      camera.updateProjectionMatrix();
+      controls.update();
+    }
+    plus360ViewBackup = null;
+    if (sceneLightsGroup) sceneLightsGroup.visible = true;
+    if (ambientLight) ambientLight.intensity = ambIntensity.value;
+    meshes.forEach(root => {
+      root.traverse(obj => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh || !mesh.material) return;
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const mat of mats) {
+          restoreGltfMaterialBases(mat);
+          const phys = mat as THREE.MeshPhysicalMaterial;
+          if (!phys.isMeshPhysicalMaterial) continue;
+          const ud = phys.userData as Record<string, unknown>;
+          if (typeof ud.__baseClearcoat === "number") phys.clearcoat = ud.__baseClearcoat as number;
+          if (typeof ud.__baseClearcoatRoughness === "number") {
+            phys.clearcoatRoughness = ud.__baseClearcoatRoughness as number;
+          }
+          if (typeof ud.__baseSpecularIntensity === "number") {
+            phys.specularIntensity = ud.__baseSpecularIntensity as number;
+          }
+          phys.needsUpdate = true;
+        }
+      });
+    });
+    if (!scene || !renderer) return;
+    scene.environment = envMap;
+    scene.environmentIntensity = Math.max(0, envIntensityVal.value);
+    scene.backgroundIntensity = Math.max(0, envIntensityVal.value);
+    applySettings();
+    applyToneMapping();
+    applyBackgroundFromSettings();
+    applyFog();
+    applyGrid();
+    applyEnv();
+    applyShadow();
+    applyAO();
+    toggleBloom();
+    toggleColor();
+    syncSceneLookPasses();
+    syncEditorGizmosVisibility();
+    requestViewportRender();
+  }
+
+  async function togglePlus360Look() {
+    if (plus360LookBusy.value) return;
+    // 手动切换后不再自动套用默认展厅，尊重用户/测试显式设置的状态
+    plus360UserToggled = true;
+    if (plus360DefaultTimer != null) {
+      window.clearTimeout(plus360DefaultTimer);
+      plus360DefaultTimer = null;
+    }
+    if (plus360LookActive.value) disablePlus360Look();
+    else await enablePlus360Look();
+  }
+
+  /**
+   * 默认套用 Plus360 展厅。
+   *
+   * 展厅的摆位/取景依赖「已挂载模型的包围盒」，因此必须等场景初始化完成（editorInitializing 结束）
+   * 且模型挂载后再调用；否则会用空包围盒把车库与镜头框歪。这里用轻量轮询等待就绪，
+   * 只执行一次；用户一旦手动切换过（含重置场景）就不再自动套用。
+   */
+  function schedulePlus360DefaultLook() {
+    if (plus360DefaultDone || plus360UserToggled) return;
+    if (plus360LookActive.value || plus360LookBusy.value) return;
+    if (plus360DefaultTimer != null) window.clearTimeout(plus360DefaultTimer);
+    const startedAt = performance.now();
+    const tick = () => {
+      plus360DefaultTimer = null;
+      if (!editorAlive || plus360DefaultDone || plus360UserToggled) return;
+      if (plus360LookActive.value || plus360LookBusy.value) return;
+      const ready = !!scene && !!renderer && !editorInitializing.value;
+      // 模型尚未挂载时再等一会儿（最多 4s），避免用空包围盒取景
+      const waitModel = meshes.size === 0 && performance.now() - startedAt < 4000;
+      if (!ready || waitModel) {
+        if (performance.now() - startedAt < 20000) {
+          plus360DefaultTimer = window.setTimeout(tick, 120);
+        }
+        return;
+      }
+      plus360DefaultDone = true;
+      void enablePlus360Look();
+    };
+    plus360DefaultTimer = window.setTimeout(tick, 0);
+  }
+
   function applyBackgroundFromSettings() {
     if (!scene || !renderer) return;
+    if (plus360LookActive.value) {
+      applyPlus360LookOverrides();
+      return;
+    }
     // 背景始终保持编辑器默认背景色；环境贴图仅用于模型反射
     const bg = new THREE.Color(normalizeViewportBgColor(bgColorVal.value));
     scene.background = bg;
@@ -2249,6 +2694,7 @@ export function useMovieEditor() {
       gridHeight: gridHeight.value,
       msaaEnabled: msaaEnabled.value,
       antialiasingMode: antialiasingMode.value,
+      antialiasStrength: antialiasStrength.value,
       maxPixelRatio: maxPixelRatio.value,
       targetFps: targetFps.value
     };
@@ -2308,6 +2754,9 @@ export function useMovieEditor() {
     } else if (d.fxaaEnabled === false) {
       antialiasingMode.value = "smaa";
     }
+    if (d.antialiasStrength !== undefined) {
+      antialiasStrength.value = d.antialiasStrength as AntialiasStrength;
+    }
     if (d.maxPixelRatio !== undefined) maxPixelRatio.value = normalizeAntialiasRatio(d.maxPixelRatio);
     if (d.targetFps !== undefined) targetFps.value = normalizeTargetFps(d.targetFps);
   }
@@ -2348,6 +2797,9 @@ export function useMovieEditor() {
   }
 
   function resetSceneSettings() {
+    if (plus360LookActive.value) disablePlus360Look();
+    // 用户显式重置：不再自动套用默认展厅，保持重置后的场景参数
+    plus360UserToggled = true;
     const d = DEFAULT_SCENE_SETTINGS;
     ambIntensity.value = d.ambIntensity;
     sceneLights.value = createDefaultSceneLights();
@@ -2494,7 +2946,7 @@ export function useMovieEditor() {
     }
     meshes.forEach(root => {
       prepareGltfMaterials(root, renderer);
-      applyMeshTextureQuality(root, renderer!);
+      applyMeshTextureQuality(root, renderer!, { mobile: isMobilePresentationView() });
       root.traverse(child => {
         const mesh = child as THREE.Mesh;
         if (!mesh.isMesh || !mesh.material) return;
@@ -2512,10 +2964,167 @@ export function useMovieEditor() {
     layoutEditorGizmosNearScene();
     applyBackgroundFromSettings();
     handleResize();
+    // 空闲预热着色器程序：避免播放中首次使用材质时的同步编译卡帧
+    scheduleWarmScenePrograms();
+  }
+
+  /**
+   * 着色器程序预热。
+   *
+   * Three 在有 KHR_parallel_shader_compile 时会把 linkProgram 的阻塞检查推迟到“首次真正使用”
+   * （WebGLProgram.isReady 注释：It may cause a stall when it's first used）。于是某个材质第一次
+   * 被渲染时会在主线程同步完成 link + 取 uniform/attribute 位置，实测一次可卡 300~450ms。
+   * 章节动画里首次切到某个可见网格/描边时正好触发，表现为“动画播到约 1s 突然掉帧/卡帧”。
+   *
+   * 解决：在空闲帧（编辑器暂停、预览/展示刚进入）调用 renderer.compile() 建好全部程序，
+   * 并主动触发一次 getUniforms/getAttributes（onFirstUse），把程序建立成本挪出播放路径。
+   * compile() 会遍历全部对象（无视 visible），所以无需改动章节可见性/姿态，零视觉副作用。
+   */
+  let programWarmupBusy = false;
+  let programWarmupDone = false;
+
+  function nextIdle(): Promise<void> {
+    return new Promise<void>(resolve => {
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(() => resolve(), { timeout: 800 });
+      } else {
+        setTimeout(resolve, 120);
+      }
+    });
+  }
+
+  function compileSceneProgramsNow() {
+    if (!renderer || !scene || !camera || !isEditorSceneReady()) return { total: 0, ready: 0 };
+    try {
+      renderer.compile(scene, camera);
+    } catch {
+      return { total: 0, ready: 0 };
+    }
+    const programs = (renderer.info?.programs ?? []) as Array<{ isReady?: () => boolean }>;
+    let ready = 0;
+    for (const p of programs) {
+      try {
+        if (p.isReady?.()) ready++;
+      } catch {
+        /* ignore */
+      }
+    }
+    return { total: programs.length, ready };
+  }
+
+  /**
+   * 强制完成 onFirstUse：three 把 linkProgram 的阻塞检查 + uniform/attribute 位置反射
+   * 推迟到“首次真正使用”（getUniforms/getAttributes 里调 onFirstUse）。compile() 只建程序，
+   * 不触发这一步，所以第一次真正绘制该材质时仍会在主线程阻塞几百毫秒。
+   * 这里在空闲/暂停态主动触发，把成本从播放路径挪走。
+   */
+  function forceProgramsFirstUse() {
+    const programs = (renderer?.info?.programs ?? []) as Array<{
+      isReady?: () => boolean;
+      getUniforms?: () => unknown;
+      getAttributes?: () => unknown;
+    }>;
+    let forced = 0;
+    for (const p of programs) {
+      try {
+        p.getUniforms?.();
+        p.getAttributes?.();
+        p.isReady?.();
+        forced++;
+      } catch {
+        /* ignore */
+      }
+    }
+    return forced;
+  }
+
+  async function warmSceneProgramsForChapter(ch?: Chapter | null) {
+    void ch;
+    if (programWarmupBusy || programWarmupDone) return;
+    if (!renderer || !scene || !camera || !isEditorSceneReady()) return;
+    programWarmupBusy = true;
+    try {
+      await nextIdle();
+      if (!renderer || !scene || !camera || !isEditorSceneReady()) return;
+      // 播放中绝不干预；预览/展示在播放中也不做（避免抢帧）
+      if (videoEl.value && !videoEl.value.paused) return;
+      // compile() 会遍历全部对象（无视 visible），因此无需改动任何章节可见性/姿态，
+      // 即可把所有材质的程序全部建立，零视觉副作用。
+      const first = compileSceneProgramsNow();
+      forceProgramsFirstUse();
+      await nextIdle();
+      if (!renderer || !scene || !camera || !isEditorSceneReady()) return;
+      if (videoEl.value && !videoEl.value.paused) return;
+      const second = compileSceneProgramsNow();
+      forceProgramsFirstUse();
+      try {
+        if (composer) composer.render();
+        else renderer.render(scene, camera);
+      } catch {
+        /* ignore */
+      }
+      programWarmupDone = true;
+      if (first.ready < first.total || second.ready < second.total) {
+        // 并行编译还没返回：再等一轮收尾（失败也不影响正确性）
+        void (async () => {
+          await nextIdle();
+          if (!renderer || !scene || !camera) return;
+          if (videoEl.value && !videoEl.value.paused) return;
+          compileSceneProgramsNow();
+          forceProgramsFirstUse();
+          try {
+            if (composer) composer.render();
+            else renderer.render(scene, camera);
+          } catch {
+            /* ignore */
+          }
+        })();
+      }
+    } catch {
+      /* ignore */
+    } finally {
+      programWarmupBusy = false;
+    }
+  }
+
+  /** 模型集加载完成 / 进入预览·展示后调用：空闲预热一次，把程序建立成本挪出播放路径 */
+  function scheduleWarmScenePrograms(ch?: Chapter | null, delayMs = 0) {
+    if (typeof window !== "undefined" && (window as any).__MOVIE_EDITOR_DISABLE_PROGRAM_WARMUP) return;
+    if (!isEditorSceneReady()) return;
+    if (typeof window === "undefined") return;
+    if (editorAlive === false) return;
+    if (delayMs > 0) {
+      window.setTimeout(() => {
+        if (!isEditorSceneReady() || editorAlive === false) return;
+        void warmSceneProgramsForChapter(ch);
+      }, delayMs);
+      return;
+    }
+    void warmSceneProgramsForChapter(ch);
+  }
+
+  /** 预热结果（供白盒探针断言） */
+  function getProgramWarmupProbe() {
+    const programs = (renderer?.info?.programs ?? []) as Array<{ isReady?: () => boolean }>;
+    let ready = 0;
+    for (const p of programs) {
+      try {
+        if (p.isReady?.()) ready++;
+      } catch {
+        /* ignore */
+      }
+    }
+    return { total: programs.length, ready, done: programWarmupDone, busy: programWarmupBusy };
   }
 
   function applyToneMapping() {
     if (!renderer) return;
+    if (plus360LookActive.value) {
+      renderer.toneMapping = PLUS360_TONE_MAPPING;
+      renderer.toneMappingExposure = PLUS360_TONE_MAPPING_EXPOSURE;
+      scheduleSaveSettings();
+      return;
+    }
     renderer.toneMapping = TONE_MAPPING_MAP[toneMapping.value] ?? THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = ppExposure.value;
     scheduleSaveSettings();
@@ -2523,6 +3132,11 @@ export function useMovieEditor() {
 
   function applyFog() {
     if (!scene) return;
+    if (plus360LookActive.value) {
+      applyPlus360LookOverrides();
+      scheduleSaveSettings();
+      return;
+    }
     const bg = new THREE.Color(normalizeViewportBgColor(bgColorVal.value));
 
     if (!fogEnabled.value) {
@@ -2667,12 +3281,13 @@ export function useMovieEditor() {
 
   function applySettings() {
     if (!scene || !renderer || !ambientLight) return;
-    ambientLight.intensity = ambIntensity.value;
+    ambientLight.intensity = plus360LookActive.value ? 0 : ambIntensity.value;
     syncSceneLights();
     applyToneMapping();
     applyBackgroundFromSettings();
     applyFog();
     ensureEnvReflectionSphere();
+    if (plus360LookActive.value) applyPlus360LookOverrides();
     scheduleSaveSettings();
   }
 
@@ -2711,11 +3326,45 @@ export function useMovieEditor() {
   let presentationGpuProfile: GpuTierProfile | null = null;
   let presentationPerfScale = 1;
   let presentationFrameDts: number[] = [];
+  /** 桌面档的自适应判据：真实 renderViewportFrame 耗时（出画间隔会被 targetFps 节流污染） */
+  let presentationRenderMs: number[] = [];
   let lastPresentationRatioSyncAt = 0;
   let lastPresentationHeavyMotion = false;
+  let lastPresentationCameraSwitching = false;
   let lastFramePresentAt = 0;
+  /** 上一帧 renderViewportFrame() 的真实耗时（ms），桌面档自适应降分辨率用 */
+  let lastRenderViewportMs = 0;
   let lastRendererPresentationStateKey = "";
   let presentationTextureQualityApplied = false;
+  /** 手机掉帧时先关 GTAO，避免 syncSceneLookPasses 立刻又打开 */
+  let mobileGtaoPausedForPerf = false;
+
+  /** 切章运镜 / 片段跟播运镜 / 用户拖转：半分辨率 GTAO 会在 CAD 接缝上爬，看起来像画面抖动 */
+  function isPresentationCameraMoving() {
+    return !!(
+      camTrans ||
+      cameraAnimating ||
+      clipCameraMovingThisFrame ||
+      cameraPoseMovedThisFrame ||
+      orbitSettling ||
+      viewportInteracting
+    );
+  }
+
+  /**
+   * 展示页运镜时把 GTAO 淡出，静止后再淡入。
+   * 只改 blendIntensity，不关 pass、不重建 composer RT / MSAA（关 pass 会让 balanced 档切采样，接缝更闪）。
+   */
+  function syncGtaoMotionStability(dtSec = 1 / 60) {
+    if (!gtaoPass || plus360LookActive.value) return;
+    const perfPause = isMobilePresentationView() && mobileGtaoPausedForPerf;
+    const moving = isPresentationMode() && isPresentationCameraMoving();
+    const target = perfPause || moving ? 0 : 1;
+    const tau = target < 0.5 ? 0.04 : 0.14;
+    const k = 1 - Math.exp(-Math.max(dtSec, 1 / 120) / tau);
+    gtaoPass.blendIntensity = THREE.MathUtils.lerp(gtaoPass.blendIntensity, target, k);
+    gtaoPass.enabled = !perfPause;
+  }
 
   function ensurePresentationGpuProfile() {
     if (!renderer) return null;
@@ -2752,53 +3401,115 @@ export function useMovieEditor() {
     return !!(camTrans || _chAnimLock || chapterPlayTarget.value || isPlaying.value);
   }
 
-  /** 展示模式动画播放掉帧时仅降低渲染分辨率，不影响动画计算 */
-  function adaptPresentationRenderPerf(frameDtSec: number) {
-    if (!isPresentationMode() || !isCoarsePointerDevice()) {
-      if (presentationPerfScale !== 1 || lastPresentationHeavyMotion) {
-        presentationPerfScale = 1;
-        lastPresentationHeavyMotion = false;
-        presentationFrameDts = [];
-        syncPresentationMotionRenderProfile(false);
-      }
-      return;
-    }
+  /**
+   * 桌面展示模式的降档下限：一直降到「渲染比 ≈ 设备 DPR」为止。
+   * 也就是把超采样让出去换帧率，但绝不低于 1:1（再低就是明显的糊，不如降档）。
+   */
+  function resolveDesktopPresentationPerfFloor(): number {
+    const base = computePresentationBasePixelRatio();
+    if (!(base > 1e-6)) return 1;
+    const native = Math.max(1, getDevicePixelRatio());
+    return Math.max(0.55, Math.min(1, native / base));
+  }
 
+  /** 展示模式动画播放掉帧时仅降低渲染分辨率，不影响动画计算 */
+  function adaptPresentationRenderPerf(frameDtSec: number, renderMs = 0) {
+    if (!isPresentationMode()) return;
+
+    // 运镜期间不改分辨率（改 DPR 会重建 composer RT，CAD 接缝会闪）。
+    // AO 由 syncGtaoMotionStability 按帧淡出，桌面/手机同一套。
+    const switching = isPresentationCameraMoving();
+    if (switching !== lastPresentationCameraSwitching) {
+      lastPresentationCameraSwitching = switching;
+      syncGtaoMotionStability(1 / 60);
+    }
+    if (switching) return;
+
+    const coarse = isCoarsePointerDevice();
     const heavyMotion = isPresentationHeavyMotion();
     if (heavyMotion !== lastPresentationHeavyMotion) {
       lastPresentationHeavyMotion = heavyMotion;
-      syncPresentationMotionRenderProfile(heavyMotion);
+      // 移动端运动期临时关 MSAA 保帧率；桌面保持 MSAA（GTAO 已占用 MSAA 通道，关掉锯齿感立涨）
+      if (coarse) syncPresentationMotionRenderProfile(heavyMotion);
     }
 
     if (!heavyMotion) {
+      presentationFrameDts = [];
+      presentationRenderMs = [];
       if (presentationPerfScale < 1) {
         presentationPerfScale = 1;
         syncRenderPixelRatio();
       }
-      presentationFrameDts = [];
+      // 静止后恢复 AO（运镜/掉帧期间可能关掉）
+      if (mobileGtaoPausedForPerf) {
+        mobileGtaoPausedForPerf = false;
+        if (isMobilePresentationView()) syncSceneLookPasses();
+      }
       return;
     }
 
-    presentationFrameDts.push(frameDtSec);
-    if (presentationFrameDts.length > 36) presentationFrameDts.shift();
-    if (presentationFrameDts.length < 18) return;
+    const ratioBudgetMs = 1000 / Math.max(30, Math.min(targetFps.value, 60));
 
-    const avgMs = (presentationFrameDts.reduce((a, b) => a + b, 0) / presentationFrameDts.length) * 1000;
-    const prev = presentationPerfScale;
-    // 掉帧时优先降分辨率（保持 SMAA），比关抗锯齿更划算
-    if (avgMs > 22) presentationPerfScale = Math.max(0.78, presentationPerfScale - 0.04);
-    else if (avgMs < 16.5) presentationPerfScale = Math.min(1, presentationPerfScale + 0.035);
-
-    const now = performance.now();
-    if (Math.abs(prev - presentationPerfScale) > 0.02 && now - lastPresentationRatioSyncAt > 800) {
-      lastPresentationRatioSyncAt = now;
-      syncRenderPixelRatio();
+    if (coarse) {
+      // 运镜中冻结分辨率与 AO 开关，避免画面闪烁
+      if (switching) return;
+      presentationFrameDts.push(frameDtSec);
+      if (presentationFrameDts.length > 36) presentationFrameDts.shift();
+      if (presentationFrameDts.length < 18) return;
+      const avgMs = (presentationFrameDts.reduce((a, b) => a + b, 0) / presentationFrameDts.length) * 1000;
+      const prevC = presentationPerfScale;
+      // 掉帧时优先关 GTAO，再缓慢降分辨率；保持 SMAA，避免糊成一片
+      if (avgMs > 22) {
+        if (!mobileGtaoPausedForPerf && gtaoPass && !plus360LookActive.value) {
+          mobileGtaoPausedForPerf = true;
+          syncSceneLookPasses();
+        } else {
+          presentationPerfScale = Math.max(0.85, presentationPerfScale - 0.03);
+        }
+      } else if (avgMs < 16.5) {
+        presentationPerfScale = Math.min(1, presentationPerfScale + 0.025);
+        if (mobileGtaoPausedForPerf) {
+          mobileGtaoPausedForPerf = false;
+          syncSceneLookPasses();
+        }
+      }
+      syncPresentationPerfScaleIfChanged(prevC);
+      return;
     }
+
+    // 桌面：超采样后单帧像素量能到 4000px 级，核显/独显都可能被顶穿，
+    // 原来这里直接 return（永久锁定 perfScale=1），高 DPI 桌面上播放就成了幻灯片。
+    // 出画间隔被 targetFps 节流污染（30fps 档恒定 ~33ms），所以主判据用真实渲染耗时，
+    // 出画间隔只作为「确实跟不上」的旁证（> 1.35 倍预算才认），避免把节流误判成掉帧。
+    if (!(renderMs > 0)) return;
+    // QA 专用：注入假的单帧耗时，用于在快显卡上验证降档链路（见 __movieEditorTest.setQaFakeRenderMs）
+    const qaFake =
+      typeof window !== "undefined" ? Number((window as any).__qaFakeRenderMs) : NaN;
+    const measuredMs = Number.isFinite(qaFake) && qaFake > 0 ? qaFake : renderMs;
+    presentationRenderMs.push(measuredMs);
+    if (presentationRenderMs.length > 40) presentationRenderMs.shift();
+    if (presentationRenderMs.length < 20) return;
+    const avgRenderMs = presentationRenderMs.reduce((a, b) => a + b, 0) / presentationRenderMs.length;
+    const avgDtMs = frameDtSec * 1000;
+    const slow = avgRenderMs > ratioBudgetMs * 0.85 || avgDtMs > ratioBudgetMs * 1.35;
+    const fast = avgRenderMs < ratioBudgetMs * 0.5 && avgDtMs < ratioBudgetMs * 1.08;
+    const floor = resolveDesktopPresentationPerfFloor();
+    const prev = presentationPerfScale;
+    if (slow) presentationPerfScale = Math.max(floor, presentationPerfScale - 0.05);
+    else if (fast) presentationPerfScale = Math.min(1, presentationPerfScale + 0.04);
+    syncPresentationPerfScaleIfChanged(prev);
+  }
+
+  function syncPresentationPerfScaleIfChanged(prev: number) {
+    if (Math.abs(prev - presentationPerfScale) <= 1e-4) return;
+    const now = performance.now();
+    if (now - lastPresentationRatioSyncAt < 800) return;
+    lastPresentationRatioSyncAt = now;
+    syncRenderPixelRatio();
   }
 
   /** 展示模式运动期间：移动端临时关 MSAA 保帧率，静止时恢复清晰度 */
-  function syncPresentationMotionRenderProfile(heavyMotion: boolean) {
-    if (!isPresentationMode()) return;
+  function syncPresentationMotionRenderProfile(heavyMotion: boolean) {    if (!isPresentationMode()) return;
     syncComposerMsaaSamples(heavyMotion);
     if (!heavyMotion && presentationPerfScale < 1) {
       presentationPerfScale = 1;
@@ -2810,35 +3521,70 @@ export function useMovieEditor() {
     return viewOnly.value || isPreviewMode.value;
   }
 
+  /** 真机触屏展示/预览：走手机渲染档，电脑端 390 模拟仍用桌面 GPU 超采样 */
+  function isMobilePresentationView() {
+    return isPresentationMode() && isMobilePresentationDevice();
+  }
+
+  function getGlbLoadConcurrency() {
+    return isMobilePresentationDevice() ? 2 : DEFAULT_GLB_LOAD_CONCURRENCY;
+  }
+
+  /**
+   * 运镜期间不再降 DPR。分辨率跳变会重建 composer RT，CAD mesh 接缝会闪成「画面抖动」。
+   * 切章首帧的 GTAO 负荷改由 syncGtaoMotionStability 淡出 AO 来消化。
+   */
+  function getRenderMotionScale() {
+    return 1;
+  }
+
+  /**
+   * 展示页像素预算上限，逼近 WebGL2 常见 maxTextureSize=8192。
+   * maxPixelRatio 是**设备相关的绝对倍率**（dpr=2 时 3x 就是 4320px 宽），
+   * 在高 DPR 屏上很容易顶到纹理上限并被显卡强制钳到 1:1，反而更糊。
+   */
+  const PRESENTATION_PIXEL_BUDGET = 4096;
+
+  /** 展示模式的「基础渲染比」：档位超采样 + 高 DPI 补偿，再受纹理像素预算封顶。 */
+  function computePresentationBasePixelRatio(): number {
+    const base = resolveEditorRenderPixelRatio(maxPixelRatio.value);
+    const el = viewportEl.value;
+    const cssW = el?.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 1440) || 1440;
+    const cssH = el?.clientHeight || (typeof window !== "undefined" ? window.innerHeight : 900) || 900;
+    const budgetRatio = Math.min(
+      PRESENTATION_PIXEL_BUDGET / Math.max(cssW, 1),
+      PRESENTATION_PIXEL_BUDGET / Math.max(cssH, 1)
+    );
+    return Math.min(base, budgetRatio);
+  }
+
   function getRenderPixelRatio() {
-    // 编辑页「预览」保持编辑器 DPR，避免每次进出重建 composer RT
-    if (viewOnly.value) {
-      const w = viewportEl.value?.clientWidth ?? 0;
-      const h = viewportEl.value?.clientHeight ?? 0;
-      const maxTex = renderer?.capabilities.maxTextureSize ?? 4096;
-      const gpu = ensurePresentationGpuProfile() ?? {
+    const motionScale = getRenderMotionScale();
+    if (isMobilePresentationView() && renderer) {
+      const profile = ensurePresentationGpuProfile() ?? {
         tier: 1 as const,
-        maxPresentationDpr: isCoarsePointerDevice() ? 1.75 : 2,
+        maxPresentationDpr: 2,
         enableComposerMsaa: false
       };
-      // 展示页：手机软顶 1.5；桌面至少 1.75，配合 SMAA
-      const coarse = isCoarsePointerDevice();
-      const configured = Math.max(
-        maxPixelRatio.value,
-        coarse ? MOBILE_PRESENTATION_DPR_SOFT_CAP : 1.75
-      );
+      const el = viewportEl.value;
+      const w = el?.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 390) || 390;
+      const h = el?.clientHeight || (typeof window !== "undefined" ? window.innerHeight : 844) || 844;
+      const maxTex = probeMaxTextureSize(renderer.getContext());
       const ratio = resolvePresentationPixelRatio(
-        configured,
+        maxPixelRatio.value,
         w,
         h,
         maxTex,
-        gpu,
+        profile,
         presentationPerfScale
       );
-      return coarse ? Math.min(ratio, MOBILE_PRESENTATION_DPR_SOFT_CAP) : ratio;
+      return Math.max(1, Math.round(ratio * motionScale * 100) / 100);
     }
-    const base = resolveEditorRenderPixelRatio(maxPixelRatio.value);
-    return Math.max(1, base * editorPerfScale);
+    if (isPresentationMode()) {
+      const base = computePresentationBasePixelRatio();
+      return Math.max(1, Math.round(base * presentationPerfScale * motionScale * 100) / 100);
+    }
+    return Math.max(1, resolveEditorRenderPixelRatio(maxPixelRatio.value) * editorPerfScale);
   }
 
   /** 编辑模式：按帧耗时自适应分辨率，运镜期间冻结避免画面抖动 */
@@ -2884,6 +3630,62 @@ export function useMovieEditor() {
     }
   }
 
+  function syncSceneLookPasses() {
+    const mobile = isMobilePresentationView();
+    if (plus360LookActive.value) {
+      applyPlus360LookOverrides();
+      if (bloomPass) bloomPass.enabled = false;
+      if (gtaoPass) gtaoPass.enabled = false;
+      if (colorPass) colorPass.enabled = false;
+      if (hueSatPass) hueSatPass.enabled = false;
+      if (brightContrastPass) brightContrastPass.enabled = false;
+      if (smaaPass) smaaPass.enabled = true;
+      if (fxaaPass) fxaaPass.enabled = false;
+    } else {
+      if (bloomPass) bloomPass.enabled = bloomIntensity.value > 0;
+      if (gtaoPass) {
+        syncGtaoMotionStability(1 / 60);
+      }
+      if (colorPass) colorPass.enabled = true;
+      if (hueSatPass) {
+        hueSatPass.enabled = true;
+        if (hueSatPass.uniforms?.saturation) {
+          hueSatPass.uniforms.saturation.value = ppSaturation.value;
+        }
+      }
+      if (brightContrastPass) {
+        brightContrastPass.enabled = true;
+        if (brightContrastPass.uniforms?.contrast) {
+          brightContrastPass.uniforms.contrast.value = ppContrast.value;
+        }
+      }
+    }
+    if (mobile) {
+      if (smaaPass) smaaPass.enabled = true;
+      if (fxaaPass) fxaaPass.enabled = false;
+    } else {
+      syncAntialiasingPasses();
+    }
+    syncMobileGtaoResolution();
+  }
+
+  let lastGtaoPassSizeKey = "";
+  function syncMobileGtaoResolution() {
+    if (!gtaoPass || !viewportEl.value) return;
+    const w = Math.max(viewportEl.value.clientWidth || 1, 1);
+    const h = Math.max(viewportEl.value.clientHeight || 1, 1);
+    if (typeof gtaoPass.setSize !== "function") return;
+    // 展示/预览：手机半分辨率 AO；桌面 0.75，减轻接缝上采样爬行，运镜负荷由淡出 AO 消化。
+    // 编辑页仍全分辨率。
+    const scale = isMobilePresentationView() ? 0.5 : isPresentationMode() ? 0.75 : 1;
+    const tw = Math.max(1, Math.round(w * scale));
+    const th = Math.max(1, Math.round(h * scale));
+    const key = `${tw}x${th}`;
+    if (key === lastGtaoPassSizeKey) return;
+    lastGtaoPassSizeKey = key;
+    gtaoPass.setSize(tw, th);
+  }
+
   function syncEditorComposerPasses() {
     if (!composer) return;
     const presentation = isPresentationMode();
@@ -2895,8 +3697,8 @@ export function useMovieEditor() {
     );
     const hasModelCfgOutline = modelConfigOutlineRegistry.size > 0;
 
-    // 动画信息播放时关掉选中描边，避免「显示=false」的零件被 OutlinePass 画成蓝线框
-    const clipPreviewPlaying = !!_chAnimLock;
+    // 仅在「墙钟片段预览」时关掉选中描边；视频跟播仍保留选中高亮，避免点选后列表/模型高亮消失。
+    const clipPreviewPlaying = !!(chAnimWallclock && _chAnimLock);
     if (outlinePass) outlinePass.enabled = !presentation && hasSelection && !clipPreviewPlaying;
     if (hoverOutlinePass) hoverOutlinePass.enabled = !presentation && hasHover && !clipPreviewPlaying;
     if (modelConfigOutlinePass) {
@@ -2908,27 +3710,7 @@ export function useMovieEditor() {
         modelConfigOutlinePass.edgeStrength = 5.5;
       }
     }
-    if (bloomPass) bloomPass.enabled = !presentation && bloomIntensity.value > 0;
-    if (gtaoPass) gtaoPass.enabled = !presentation;
-    // 每帧同步色彩校正数值，避免只改了 ref、uniforms 未刷新导致「滑了没效果」
-    if (colorPass) colorPass.enabled = !presentation;
-    if (hueSatPass) {
-      hueSatPass.enabled = !presentation;
-      if (hueSatPass.uniforms?.saturation) {
-        hueSatPass.uniforms.saturation.value = ppSaturation.value;
-      }
-    }
-    if (brightContrastPass) {
-      brightContrastPass.enabled = !presentation;
-      if (brightContrastPass.uniforms?.contrast) {
-        brightContrastPass.uniforms.contrast.value = ppContrast.value;
-      }
-    }
-    // 展示页每帧兜底：SMAA 常开（手机/电脑锯齿主防线，成本远低于高 MSAA）
-    if (presentation) {
-      if (fxaaPass) fxaaPass.enabled = false;
-      if (smaaPass) smaaPass.enabled = true;
-    }
+    syncSceneLookPasses();
   }
 
   /** 展示模式：SMAA + MSAA 轻量后处理（对齐 Oxide PostProcessing 思路） */
@@ -2941,15 +3723,22 @@ export function useMovieEditor() {
     if (!renderer || !scene || !camera || envBakeBusy) return;
     if (renderer.getContext()?.isContextLost?.()) return;
     syncRendererPresentationState();
+    const __rT0 = performance.now();
     if (composer) {
       applyPostProcessing();
       composer.render();
     } else {
       renderer.render(scene, camera);
     }
+    const __rMs = performance.now() - __rT0;
+    if (typeof window !== "undefined") {
+      (window as any).__qaRenderMs = Math.round(__rMs * 100) / 100;
+      const q = (window as any).__qaRenderMaxMs;
+      if (!q || __rMs > q) (window as any).__qaRenderMaxMs = Math.round(__rMs * 100) / 100;
+    }
   }
 
-  /** 展示模式关闭编辑器专用 Pass，强制 SMAA 抗锯齿 */
+  /** 展示/预览只关编辑器 gizmo，场景外观（抗锯齿/AO/辉光/校色）与编辑页一致 */
   function syncPresentationRenderProfile(opts?: { skipComposerRt?: boolean }) {
     const presentation = isPresentationMode();
     if (outlinePass) {
@@ -2964,7 +3753,6 @@ export function useMovieEditor() {
     }
     if (modelConfigOutlinePass) {
       modelConfigOutlinePass.enabled = modelConfigOutlineRegistry.size > 0;
-      // 展示页轮廓必须全分辨率，降采样会让红框锯齿非常明显
       if (presentation) {
         modelConfigOutlinePass.downSampleRatio = 1;
         modelConfigOutlinePass.edgeGlow = 0;
@@ -2972,16 +3760,7 @@ export function useMovieEditor() {
         modelConfigOutlinePass.edgeStrength = 5.5;
       }
     }
-    if (bloomPass) bloomPass.enabled = !presentation && bloomIntensity.value > 0;
-    if (colorPass) colorPass.enabled = !presentation;
-    if (hueSatPass) hueSatPass.enabled = !presentation;
-    if (brightContrastPass) brightContrastPass.enabled = !presentation;
-    if (presentation) {
-      if (fxaaPass) fxaaPass.enabled = false;
-      if (smaaPass) smaaPass.enabled = true;
-    } else {
-      syncAntialiasingPasses();
-    }
+    syncSceneLookPasses();
     if (!opts?.skipComposerRt) {
       syncComposerMsaaSamples();
       syncRenderPixelRatio();
@@ -2989,42 +3768,32 @@ export function useMovieEditor() {
     if (presentation && renderer) {
       ensurePresentationGpuProfile();
       if (!presentationTextureQualityApplied) {
-        meshes.forEach(root => applyMeshTextureQuality(root, renderer));
+        meshes.forEach(root =>
+          applyMeshTextureQuality(root, renderer, { mobile: isMobilePresentationView() })
+        );
         presentationTextureQualityApplied = true;
       }
     }
   }
 
-  function syncComposerMsaaSamples(presentationHeavyMotion = isPresentationHeavyMotion()) {
+  function syncComposerMsaaSamples(_presentationHeavyMotion = false) {
     if (!composer || !renderer) return;
     const gl = renderer.getContext();
-    const gpu = viewOnly.value ? ensurePresentationGpuProfile() : null;
-    const presentation = viewOnly.value;
-    const editorMotion = !presentation && isEditorHeavyMotion();
-    const coarse = isCoarsePointerDevice();
-    const msaaBase = presentation ? gpu?.enableComposerMsaa ?? false : msaaEnabled.value;
-    // GTAOPass 与 EffectComposer MSAA 不兼容（官方示例也禁用 MSAA）；AO 开启时强制 0
+    const msaaBase = msaaEnabled.value;
+    // r184 的 GTAOPass 不再读取 readBuffer.samples（只用自己的 RT + camera 矩阵），
+    // 因此 AO 与 Composer MSAA 可以共存；旧版「AO 开启 → samples=0」的兼容分支会让
+    // CAD 高模斜边出现肉眼可见的阶梯。现在由 antialiasStrength 决定是否让出 MSAA。
     const aoActive = !!(gtaoPass && gtaoPass.enabled);
+    const allowMsaaWithAo = antialiasStrength.value === "max";
 
     let samples = 0;
-    if (aoActive) {
-      samples = 0;
-    } else if (presentation) {
-      // 电脑展示：固定 2x MSAA（不随播放开关，避免 RT 反复重建打爆显存）
-      // 手机展示：0，完全靠 SMAA + DPR（更稳、更省）
-      if (msaaBase && gl instanceof WebGL2RenderingContext && !coarse) {
-        samples = 2;
-      }
-    } else if (msaaBase && gl instanceof WebGL2RenderingContext && !editorMotion) {
-      samples = 4;
+    // 采样数不随播放/运镜切换，避免每切一章 composer.reset 卡一帧
+    if ((!aoActive || allowMsaaWithAo) && msaaBase && gl instanceof WebGL2RenderingContext) {
+      samples = isCoarsePointerDevice() ? 2 : 4;
     }
 
-    // 展示页用 8bit RT：SMAA 更合适，也比 HalfFloat+MSAA 省显存
-    // 编辑器默认 HalfFloat 以获得 HDR 精度，但不支持 EXT_float_blend 时回退到 UnsignedByte
-    // AO 开启时也强制 UnsignedByte：GTAO multiply blend 在 HalfFloat RT 上常失效
     const hasFloatBlend = !!(window as any).__hasFloatBlend;
-    const rtType =
-      presentation || !hasFloatBlend || aoActive ? THREE.UnsignedByteType : THREE.HalfFloatType;
+    const rtType = !hasFloatBlend || aoActive ? THREE.UnsignedByteType : THREE.HalfFloatType;
     const ratio = renderer.getPixelRatio();
     const size = renderer.getSize(new THREE.Vector2());
     const pw = Math.max(Math.round(size.width * ratio), 1);
@@ -3064,21 +3833,23 @@ export function useMovieEditor() {
 
   function syncAntialiasingPasses() {
     const mode = antialiasingMode.value;
-    const presentation = isPresentationMode();
-    if (presentation) {
-      // 展示页统一走 SMAA（电脑 DPR 高还不明显；手机关了会严重锯齿）
-      if (fxaaPass) fxaaPass.enabled = false;
-      if (smaaPass) smaaPass.enabled = true;
-      return;
-    }
-    // 编辑中的模型轮廓在旋转/移动时，SMAA 对粗描边比 FXAA 更稳定，减少锯齿闪动
-    const preferSmaaForModelOutline = modelConfigOutlineRegistry.size > 0;
+    // 预览/展示沿用场景面板选择；仅编辑态选中模型轮廓时用 SMAA 压描边闪烁
+    const preferSmaaForModelOutline =
+      plus360LookActive.value || (!isPresentationMode() && modelConfigOutlineRegistry.size > 0);
     if (fxaaPass) fxaaPass.enabled = !preferSmaaForModelOutline && mode === "fxaa";
     if (smaaPass) smaaPass.enabled = preferSmaaForModelOutline || mode === "smaa";
   }
 
   function syncRendererPresentationState() {
     if (!renderer) return;
+    if (plus360LookActive.value) {
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.VSMShadowMap;
+      renderer.toneMapping = PLUS360_TONE_MAPPING;
+      renderer.toneMappingExposure = PLUS360_TONE_MAPPING_EXPOSURE;
+      renderer.setClearColor(0x000000, 1);
+      return;
+    }
     const key = [
       shadowEnabled.value,
       shadowType.value,
@@ -3118,7 +3889,6 @@ export function useMovieEditor() {
     }
 
     resetEditorAdaptiveResolution();
-    // 先按编辑器模式同步，再套展示配置（展示必须最后强制开 SMAA）
     syncAntialiasingPasses();
     handleResize();
     syncPresentationRenderProfile();
@@ -3205,8 +3975,9 @@ export function useMovieEditor() {
     outlinePass.downSampleRatio = 1;
     outlinePass.visibleEdgeColor.set(SELECTION_COLOR);
     outlinePass.hiddenEdgeColor.set(HIDDEN_EDGE_COLOR);
-    outlinePass.edgeStrength = 5;
-    outlinePass.edgeThickness = 1.6;
+    outlinePass.edgeStrength = 4.2;
+    // 选中线框按需求加粗一倍（原 edgeThickness 1.2）
+    outlinePass.edgeThickness = 2.4;
     outlinePass.edgeGlow = 0;
     outlinePass.pulsePeriod = 0;
     composer.addPass(outlinePass);
@@ -3276,7 +4047,7 @@ export function useMovieEditor() {
       bloomPass.strength = bloomIntensity.value * 0.4;
       bloomPass.threshold = Math.max(0.35, bloomThreshold.value);
       bloomPass.radius = bloomRadius.value;
-      bloomPass.enabled = !isPresentationMode() && bloomIntensity.value > 0;
+      bloomPass.enabled = plus360LookActive.value ? false : bloomIntensity.value > 0;
     }
     scheduleSaveSettings();
   }
@@ -3294,6 +4065,7 @@ export function useMovieEditor() {
     };
     hide(gridHelper);
     hide(envReflectionProbe?.group);
+    hide(plus360LookRoot);
     sceneLightRuntimes.forEach(rt => hide(rt.gizmo));
     scene?.traverse(obj => {
       if (
@@ -3338,7 +4110,8 @@ export function useMovieEditor() {
       distanceFallOff: aoDistanceFallOff.value,
       radius: aoRadius.value,
       scale: aoScale.value,
-      screenSpaceRadius: true
+      screenSpaceRadius: true,
+      samples: isMobilePresentationView() ? 8 : 16
     });
     gtaoPass.gtaoMaterial.needsUpdate = true;
 
@@ -3361,6 +4134,39 @@ export function useMovieEditor() {
     }
   }
 
+  function setGtaoBlendIntensity(v: number) {
+    if (!gtaoPass || !Number.isFinite(v)) return;
+    gtaoPass.blendIntensity = Math.min(4, Math.max(0, v));
+    scheduleSaveSettings();
+  }
+
+  /** QA: toggle GTAO on/off in place so we can attribute remaining edge gradients. */
+  function setGtaoEnabled(on: boolean) {
+    if (!gtaoPass) return false;
+    gtaoPass.enabled = !!on;
+    syncComposerMsaaSamples();
+    syncRenderPixelRatio();
+    renderViewportFrame();
+    return gtaoPass.enabled;
+  }
+
+  function setAntialiasingMode(mode: string) {
+    if (!["none", "ssaa", "smaa", "fxaa"].includes(mode)) return;
+    antialiasingMode.value = mode as AntialiasingMode;
+    applyAntialiasingNow();
+  }
+
+  /** 切换几何抗锯齿强度（balanced / max）；max 会在 GTAO 开启时也启用 Composer MSAA */
+  function setAntialiasStrength(strength: string) {
+    if (!["balanced", "max"].includes(strength)) return;
+    antialiasStrength.value = strength as AntialiasStrength;
+    resetEditorAdaptiveResolution();
+    syncComposerMsaaSamples();
+    syncRenderPixelRatio();
+    renderViewportFrame();
+    scheduleSaveSettings();
+  }
+
   function applyAO() {
     if (!composer) initComposer();
     if (!composer || !gtaoPass) return;
@@ -3370,11 +4176,25 @@ export function useMovieEditor() {
       composer.passes.splice(1, 0, gtaoPass);
     }
 
-    gtaoPass.enabled = !isPresentationMode();
+    if (plus360LookActive.value) {
+      gtaoPass.enabled = false;
+      syncComposerMsaaSamples();
+      scheduleSaveSettings();
+      return;
+    }
     gtaoPass.output = GTAOPass.OUTPUT.Default;
     gtaoPass.blendIntensity = 1;
+    gtaoPass.updateGtaoMaterial({
+      distanceFallOff: aoDistanceFallOff.value,
+      radius: aoRadius.value,
+      scale: aoScale.value,
+      screenSpaceRadius: true,
+      samples: isMobilePresentationView() ? 8 : 16
+    });
+    gtaoPass.gtaoMaterial.needsUpdate = true;
     installGtaoPassModelCoverage();
     updateAoSceneCoverage();
+    syncSceneLookPasses();
 
     // AO 开启时必须关掉 Composer MSAA，否则 multiply blend 无效
     syncComposerMsaaSamples();
@@ -3383,7 +4203,7 @@ export function useMovieEditor() {
 
   function toggleColor() {
     if (!composer) initComposer();
-    const colorEnabled = !isPresentationMode();
+    const colorEnabled = !plus360LookActive.value;
     if (composer) {
       if (colorPass) colorPass.enabled = colorEnabled;
       if (hueSatPass) {
@@ -3426,9 +4246,10 @@ export function useMovieEditor() {
     }
     gridHelper = createViewportGrid(gridSize.value, gridDivisions.value);
     gridHelper.position.set(0, gridHeight.value, 0);
-    gridHelper.visible = gridVisible.value;
+    gridHelper.visible = plus360LookActive.value ? false : gridVisible.value;
     scene.add(gridHelper);
     applyFog();
+    if (plus360LookActive.value) applyPlus360LookOverrides();
     scheduleSaveSettings();
   }
 
@@ -3437,6 +4258,20 @@ export function useMovieEditor() {
   });
 
   function applyModelEnvReflectionIntensity(targetRoot?: THREE.Object3D) {
+    if (plus360LookActive.value) {
+      if (targetRoot) {
+        bindPlus360ModelIbl(
+          targetRoot,
+          (plus360Pmrem ?? plus360Cube ?? scene?.environment ?? null) as THREE.Texture | null,
+          PLUS360_ENV_INTENSITY,
+          plus360Cube
+        );
+        bindPlus360ShadowCasters(targetRoot);
+        return;
+      }
+      applyPlus360ModelEnv();
+      return;
+    }
     const intensity = Math.max(0, envReflectionIntensity.value);
     const envI = Math.max(0, envIntensityVal.value);
     const envTex = envMap ?? scene?.environment ?? null;
@@ -3452,6 +4287,12 @@ export function useMovieEditor() {
 
   function applyEnv() {
     if (!scene) return;
+    if (plus360LookActive.value) {
+      applyPlus360LookOverrides();
+      applyPlus360ModelEnv();
+      scheduleSaveSettings();
+      return;
+    }
     const rotY = THREE.MathUtils.degToRad(envRotation.value);
     scene.environmentRotation.set(0, rotY, 0);
     scene.backgroundRotation.set(0, rotY, 0);
@@ -3519,6 +4360,43 @@ export function useMovieEditor() {
   function advanceCameraTransition(now: number) {
     if (!camTrans || !camera || !controls) return;
 
+    if (playSwitchCameraActive && afterCameraChapterId) {
+      const ch =
+        chapters.value.find(c => c.id === afterCameraChapterId) ?? selectedChapter.value;
+      if (ch) {
+        const live = peekPlayThroughTime() ?? currentTime.value;
+        const inChapter =
+          Number.isFinite(live) && isChapterInPlaybackRange(ch, live);
+        const elapsed = inChapter
+          ? getChapterAnimElapsed(ch, live)
+          : playSwitchLandingElapsed;
+        const pose = resolveCameraPoseAtElapsed(ch, elapsed);
+        let epx = pose.position[0];
+        let epy = pose.position[1];
+        let epz = pose.position[2];
+        let etx = pose.target[0];
+        let ety = pose.target[1];
+        let etz = pose.target[2];
+        // Plus360：播放跟随运镜也夹回车库内部，避免镜头跑出房子。
+        if (plus360LookActive.value && plus360LookRoot) {
+          const clamped = clampPlus360CameraPose(
+            plus360LookRoot,
+            new THREE.Vector3(epx, epy, epz),
+            new THREE.Vector3(etx, ety, etz)
+          );
+          epx = clamped.position.x;
+          epy = clamped.position.y;
+          epz = clamped.position.z;
+          etx = clamped.target.x;
+          ety = clamped.target.y;
+          etz = clamped.target.z;
+        }
+        camTrans.ep.set(epx, epy, epz);
+        camTrans.et.set(etx, ety, etz);
+        camTrans.tf = pose.fov;
+      }
+    }
+
     if (!camTransAdvanceLastAt) {
       camTransAdvanceLastAt = now;
       camTrans.elapsed = 0;
@@ -3577,12 +4455,15 @@ export function useMovieEditor() {
     elapsed: number,
     options?: { rebuildOutlines?: boolean }
   ) {
+    qaHeavyResyncCount++;
     adoptPlaybackCache(ch);
     invalidateChapterAnimPivotCaches(ch);
     resetGltfMixersForChapterResync();
     // 切章或本章含线框/描边/高亮时必须重建；skip 会留下「有模型无线框」或 colorWrite=false 变黑
     const rebuildOutlines =
-      options?.rebuildOutlines === true || chapterNeedsOutlineRebuild(ch);
+      options?.rebuildOutlines === false
+        ? false
+        : options?.rebuildOutlines === true || chapterNeedsOutlineRebuild(ch);
     applyChapterModelState(ch, elapsed, {
       skipOutlineRebuild: !rebuildOutlines,
       skipOverlaySync: false,
@@ -3629,23 +4510,62 @@ export function useMovieEditor() {
    */
   function syncVideoDrivenChapterMesh() {
     const video = videoEl.value;
-    if (!video || video.paused) return;
+    if (!video) return;
+    const playThrough = peekPlayThroughTime();
+    // 播放切章后视频常 seeking/paused 2–3s；墙钟仍要推进 clips，不能把动画冻在段首。
+    if (video.paused && playThrough == null) return;
     if (chAnimWallclock) return;
 
     // 播放中解开残留运镜/seek 锁，避免 mesh 永久停在首帧
     recoverStuckPlaybackLocks(video);
 
     // 切章/seek 锁定期：禁止用尚未到位的旧 currentTime 解析上一章。
-    // 交互 cut 已套好目标姿态；seeking 时不要再用旧时钟覆盖。
-    if (videoChapterSyncPaused || presentationChapterTransition) {
-      return;
+    // 交互 cut 已套好目标姿态；仅在媒体仍 seeking 或跳转未落点时跳过。
+    if (playThrough == null) {
+      if (videoChapterSyncPaused || presentationChapterTransition) {
+        return;
+      }
+      if (video.seeking) return;
+      if (
+        playbackJumpSeekPending &&
+        presentationSeekTargetTime != null &&
+        !canAdoptPresentationVideoTime(video, presentationSeekTargetTime)
+      ) {
+        return;
+      }
     }
-    if (video.seeking && presentationSeekTargetTime != null) {
+
+    // 用户切章运镜中：钉在目标章。换视频后新媒体 currentTime=0 会把可播放章解析成第一章并瞬切镜头。
+    if (isUserChapterCameraSwitchActive()) {
+      const pinned =
+        (afterCameraChapterId
+          ? chapters.value.find(c => c.id === afterCameraChapterId)
+          : null) ??
+        chapterPlayTarget.value ??
+        selectedChapter.value ??
+        null;
+      if (pinned) {
+        const live = peekPlayThroughTime() ?? currentTime.value;
+        const elapsed = isChapterInPlaybackRange(pinned, live)
+          ? getChapterAnimElapsed(pinned, live)
+          : playSwitchLandingElapsed;
+        applyChapterWallclockFrame(pinned, elapsed, { skipCamera: true });
+        // 运镜期间也必须推进「已应用章/章内时间」记账：否则这 1–2s 内 el 停在 0，
+        // 运镜结束那一帧 el 一次性跳到真实值，动画看起来「先卡住再跳到后面」。
+        chAnimChapterId = pinned.id;
+        editPlaybackSyncChapterId = pinned.id;
+        editPlaybackSyncElapsed = elapsed;
+        lastVideoPlaybackSyncTime = Number.isFinite(live) ? live : lastVideoPlaybackSyncTime;
+        return;
+      }
       return;
     }
 
-    const mediaT = video.currentTime;
-    const loopRewind = detectVideoLoopRewind(mediaT);
+    const mediaT = playThrough ?? video.currentTime;
+    const loopRewind =
+      playThrough == null &&
+      !isUserChapterCameraSwitchActive() &&
+      detectVideoLoopRewind(mediaT);
     // 切章/seek 未到位时必须用目标时间采样 clips，禁止拿旧 currentTime 把片段直接打到末帧/默认
     const t = loopRewind ? 0 : resolvePresentationPlaybackTime(video);
     const queryTime = t;
@@ -3655,18 +4575,30 @@ export function useMovieEditor() {
       chapterSeekPinId = null;
     }
 
-    // 优先走统一解析（含 playTarget 钉住），避免仅按 queryTime 在 seek 尾段回刷上一章
-    let ch = resolveVideoPlaybackChapter(video);
+    // 章节解析必须与展示页 syncPresentationPlaybackFromVideo 同源、同序：
+    // 先严格按时间解析（resolveActiveAnimationAtTime），再回退「钉住目标章 / seek 锁」解析。
+    // 若这里优先用带 ±EPS 容差的解析，边界前后 ~50ms 内本函数与展示页会解析出不同的章，
+    // 两条 sync 每帧互相覆盖显隐 —— 表现就是「播到本章却混用上一章参数 / 模型一顿一顿」。
+    let ch = resolvePlaybackChapterAtTime(queryTime);
     if (!ch || !chapterBelongsToActiveVideo(ch)) {
+      const pinnedCh = resolveVideoPlaybackChapter(video);
+      ch = chapterBelongsToActiveVideo(pinnedCh) ? pinnedCh : null;
+    }
+    // 只在「跳章尚未落到目标章」时钉住 playTarget。
+    // 禁止：play-through 运行中、时钟已离开钉住章（自动播过 endTime）仍强制旧章——
+    // 那会让左侧高亮和 3D 一直停在起播那一章，暂停清 pin 后看起来又正常。
+    if (
+      !viewOnly.value &&
+      !isPreviewMode.value &&
+      chapterBelongsToActiveVideo(chapterPlayTarget.value) &&
+      isSeekPinActive(chapterPlayTarget.value, queryTime)
+    ) {
+      ch = chapterPlayTarget.value;
+    }
+    if (!ch) {
       const navChapter = getPresentationChapterAtVideoTime(queryTime);
       const playable = navChapter ? resolvePlayableChapterForPresentation(navChapter) : null;
       ch = chapterBelongsToActiveVideo(playable) ? playable : null;
-    }
-    // 再兜底：严格按当前活动视频时间轴解析，绝不跨视频
-    if (!ch) {
-      ch = activeVideoId.value
-        ? resolveActiveAnimationAtTime(nodes.value, activeVideoId.value, queryTime)
-        : null;
     }
 
     if (!ch) {
@@ -3684,9 +4616,13 @@ export function useMovieEditor() {
 
     const elapsed = getChapterAnimElapsed(ch, queryTime);
     const chapterChanged = editPlaybackSyncChapterId !== ch.id || chAnimChapterId !== ch.id;
+    if (chapterChanged) {
+      qaChapterSwitchCount++;
+      qaLastSwitchChapterIds.push(`${ch.id}`);
+      if (qaLastSwitchChapterIds.length > 400) qaLastSwitchChapterIds.shift();
+    }
     if (chapterChanged || !clipPlayCameraOrigin) {
       capturePlaybackCameraOrigin();
-      clipPlayCameraOrigin = resolvePlaybackCameraFrom(ch, elapsed) ?? clipPlayCameraOrigin;
     }
     const elapsedRegressed =
       !chapterChanged &&
@@ -3698,11 +4634,31 @@ export function useMovieEditor() {
     chAnimWallclock = false;
 
     if (chapterChanged) {
+      qaFlow("chapter-changed:video-driven", {
+        chapterId: ch.id,
+        chapterName: ch.name,
+        before: editPlaybackSyncChapterId,
+        chAnimChapterId,
+        seekPin: chapterSeekPinId,
+        mediaT,
+        queryTime,
+        videoCurrent: video.currentTime,
+        playThrough: peekPlayThroughTime(),
+        playTarget: chapterPlayTarget.value?.id ?? null,
+        uiChapter: presentationUiChapterId.value ?? null
+      });
       lastPresentationAutoSwitchChapterId = ch.id;
       // 换动画后必须重套片段外观，否则会沿用上一动画的 clipVisual / 运镜起点
       wallclockVisualClipId = null;
       lastClipCameraId = null;
       restorePlaybackTargetsNotInChapter(ch);
+      if (!isPlayIntentActive(video)) {
+        stripAllEditorVisualOverlays();
+      } else {
+        chapterFxAppliedSignature = "";
+        playbackFxOwnersByModel.clear();
+      }
+      qaVisibilityApplyCount++;
       applyChapterVisibilityOnly(ch);
       adoptPlaybackCache(ch);
     }
@@ -3719,17 +4675,35 @@ export function useMovieEditor() {
       editPlaybackSyncChapterId = ch.id;
       editPlaybackSyncElapsed = elapsed;
       chAnimChapterId = ch.id;
-      if (chapterChanged) markPlaybackAppliedChapter(ch);
+      if (chapterChanged) {
+        // 无动画章的 nodeConfigs 外观同样要严格生效（并清掉上一章残留）
+        applyChapterNodeAppearance(ch, { playback: true, forceClearStale: true });
+        markPlaybackAppliedChapter(ch);
+      }
       return;
     }
 
     if (loopRewind || chapterChanged || elapsedRegressed) {
+      // 播放中自动跨段 / 交互切章后：禁止整树 resync+描边（0.6–0.9s 卡死），只采样 clips。
+      if (!loopRewind && (shouldSkipHeavyPlaybackResync() || isPlayIntentActive(video))) {
+        chAnimChapterId = ch.id;
+        editPlaybackSyncChapterId = ch.id;
+        editPlaybackSyncElapsed = elapsed;
+        applyChapterWallclockFrame(ch, elapsed);
+        lastVideoPlaybackSyncTime = mediaT;
+        if (chapterChanged) {
+          applyChapterNodeAppearance(ch, { playback: true, forceClearStale: true, elapsed });
+          markPlaybackAppliedChapter(ch);
+        }
+        return;
+      }
       chAnimChapterId = ch.id;
       const heavyClipChapter = chapterClipTargetCount(ch) >= CLIP_HEAVY_TARGET_THRESHOLD;
       resyncChapterMeshFromVideo(video, ch, elapsed, {
         // 百级显隐片段禁止切章 rebuildOutline；否则主线程卡死、进度条也跟着停
         rebuildOutlines:
           !heavyClipChapter &&
+          peekPlayThroughTime() == null &&
           (chapterChanged || loopRewind || chapterNeedsOutlineRebuild(ch))
       });
       applyClipCameraAtElapsed(ch, elapsed);
@@ -3741,7 +4715,10 @@ export function useMovieEditor() {
             : null;
         wallclockVisualClipId = activeClip?.id ?? "__none__";
       }
-      if (chapterChanged) markPlaybackAppliedChapter(ch);
+      if (chapterChanged) {
+        applyChapterNodeAppearance(ch, { playback: true, forceClearStale: true, elapsed });
+        markPlaybackAppliedChapter(ch);
+      }
       if (loopRewind) lastPresentationAutoSwitchChapterId = null;
       return;
     }
@@ -3871,9 +4848,16 @@ export function useMovieEditor() {
         video.pause();
         return;
       }
+      if (peekPlayThroughTime() != null) {
+        const live = peekPlayThroughTime()!;
+        presentationPlaybackSession.committedTime = live;
+        syncPresentationUiFromTimeline(live);
+        if (!seekLocked) syncPresentationPlaybackFromVideo(video);
+        return;
+      }
       const target = presentationPlaybackSession.targetTime;
-      if (canAdoptPresentationVideoTime(video, target)) {
-        presentationSeekTargetTime = null;
+      if (canAdoptPresentationVideoTime(video, target) || !playbackJumpSeekPending) {
+        clearPlaybackSeekTarget();
         presentationPlaybackSession.committedTime = video.currentTime;
         presentationPlaybackSession.phase = "playing";
       } else if (
@@ -3913,7 +4897,7 @@ export function useMovieEditor() {
   function syncEditProgressHighlightInMainLoop() {
     if (viewOnly.value || isPreviewMode.value) return;
     const video = videoEl.value;
-    if (!video || video.seeking) return;
+    if (!video || (video.seeking && peekPlayThroughTime() == null)) return;
 
     // 播放中 seek/运镜锁残留：强制解锁，否则进度条与动画组件会一直不动
     recoverStuckPlaybackLocks(video);
@@ -3922,7 +4906,14 @@ export function useMovieEditor() {
     const seekLocked = videoChapterSyncPaused || presentationChapterTransition;
     if (seekLocked) return;
 
-    if (!video.paused && !video.ended) {
+    if (isPlayIntentActive(video) && !video.ended) {
+      const live = peekPlayThroughTime();
+      if (live != null) {
+        currentTime.value = live;
+        syncClipProgressFromVideoTime(live);
+        syncEditModePlaybackFromVideo(video);
+        return;
+      }
       if (!isPresentationSeekRollback(video.currentTime, currentTime.value)) {
         currentTime.value = video.currentTime;
         syncEditModePlaybackFromVideo(video);
@@ -3942,14 +4933,15 @@ export function useMovieEditor() {
   function syncClipProgressFromVideoTime(t: number) {
     if (chAnimWallclock) return;
     const pinned = resolveChapterSeekPin();
+    const pinActive = isSeekPinActive(pinned, t);
     const ch =
-      pinned ||
+      (pinActive ? pinned : null) ||
       (chapterPlayTarget.value && isChapterInPlaybackRange(chapterPlayTarget.value, t)
         ? chapterPlayTarget.value
         : null) ||
       getPlaybackChapterAtTime(t);
-    if (pinned && !isChapterInPlaybackRange(pinned, t)) {
-      const span = Math.max(0.1, pinned.endTime - pinned.startTime);
+    if (pinActive) {
+      const span = Math.max(0.1, pinned!.endTime - pinned!.startTime);
       totalPlaying.value = true;
       clipPlayElapsed.value = 0;
       clipPlayDuration.value = span;
@@ -3974,16 +4966,29 @@ export function useMovieEditor() {
   function animate(now = performance.now()) {
     afid = requestAnimationFrame(animate);
     if (renderLoopPausedByVisibility) return;
+    const __aT0 = performance.now();
+    const __qa = typeof window !== "undefined" && (window as any).__qaAniTrace;
+    const __s = __qa ? [__aT0] : null;
+    const __mark = () => {
+      if (!__s) return;
+      __s.push(performance.now());
+    };
 
     const frameDiagT0 = isPlaybackDiagnosticsEnabled() ? performance.now() : 0;
+    clipCameraAppliedThisFrame = false;
+    clipCameraMovingThisFrame = false;
+    advancePlayThroughClock(now);
     advanceCameraTransition(now);
     syncPresentationProgressInMainLoop(now);
     syncEditProgressHighlightInMainLoop();
+    __mark();
 
     // 视频驱动位移：编辑/预览共用，放在 FPS 节流之前以免漏掉循环回跳帧
     syncVideoDrivenChapterMesh();
+    __mark();
     // 墙钟预览必须每帧推进（进度条 + 片段态），不能被 present 节流吞掉
     syncWallclockChapterAnimationInMainLoop(now);
+    __mark();
 
     // 转镜头必须每帧更新，不能跟出画节流绑在一起
     const camPx = camera.position.x;
@@ -3992,8 +4997,32 @@ export function useMovieEditor() {
     const tgtX = controls.target.x;
     const tgtY = controls.target.y;
     const tgtZ = controls.target.z;
-    if (!camTrans || viewportInteracting || playbackCameraUserOverride) {
+    if (clipCameraAppliedThisFrame && !viewportInteracting && !playbackCameraUserOverride) {
+      // 片段运镜本帧已写镜头，阻尼会把镜头拽回上一镜再弹回来
+    } else if (!camTrans || viewportInteracting || playbackCameraUserOverride) {
       controls.update();
+    }
+    // Plus360：每帧把镜头夹回车库内部（运镜/拖拽/阻尼都不会跑到房子外面）。
+    if (plus360LookActive.value && plus360LookRoot) {
+      const caged = clampPlus360CameraPose(plus360LookRoot, camera.position, controls.target);
+      let changed = false;
+      if (
+        camera.position.x !== caged.position.x ||
+        camera.position.y !== caged.position.y ||
+        camera.position.z !== caged.position.z
+      ) {
+        camera.position.copy(caged.position);
+        changed = true;
+      }
+      if (
+        controls.target.x !== caged.target.x ||
+        controls.target.y !== caged.target.y ||
+        controls.target.z !== caged.target.z
+      ) {
+        controls.target.copy(caged.target);
+        changed = true;
+      }
+      if (changed) camera.lookAt(controls.target);
     }
     const dampingMoving =
       Math.abs(camera.position.x - camPx) > 1e-5 ||
@@ -4002,6 +5031,7 @@ export function useMovieEditor() {
       Math.abs(controls.target.x - tgtX) > 1e-5 ||
       Math.abs(controls.target.y - tgtY) > 1e-5 ||
       Math.abs(controls.target.z - tgtZ) > 1e-5;
+    cameraPoseMovedThisFrame = dampingMoving;
 
     if (orbitSettling) {
       if (viewportInteracting) {
@@ -4013,6 +5043,7 @@ export function useMovieEditor() {
         flushOrbitSettleWork();
       }
     }
+    __mark();
 
     const orbitBusy = viewportInteracting || orbitSettling || !!viewportPickState;
     const mediaPlaying = !!(
@@ -4023,14 +5054,18 @@ export function useMovieEditor() {
 
     const targetInterval = 1000 / targetFps.value;
     const sinceLastPresent = viewportLastPresentAt ? now - viewportLastPresentAt : targetInterval;
-    // 拖转/阻尼惯性必须每帧出画，否则会一顿一顿再补到目标角
+    qaRafTicks++;
+    const cameraBusy = !!(camTrans || cameraAnimating || clipCameraMovingThisFrame);
+    // 拖转/阻尼惯性必须每帧出画，否则会一顿一顿再补到目标角。
+    // 手机运镜同样不节流：30fps 出画在 90Hz 屏上会明显发抖。
     if (
       viewportLastPresentAt &&
       sinceLastPresent < targetInterval * 0.9 &&
-      !camTrans &&
+      !cameraBusy &&
       !orbitBusy &&
       !dampingMoving
     ) {
+      qaThrottleSkips++;
       return;
     }
 
@@ -4039,7 +5074,7 @@ export function useMovieEditor() {
     const shouldPresent = shouldPresentFrame(
       {
         playing: playbackActive || interactionKeepAlive,
-        cameraTransition: !!camTrans,
+        cameraTransition: !!(camTrans || cameraAnimating || clipCameraMovingThisFrame),
         orbitBusy,
         dampingMoving,
         needsRender: viewportNeedsRender || interactionKeepAlive
@@ -4106,14 +5141,49 @@ export function useMovieEditor() {
       }
     }
     lastFramePresentAt = now;
+    // 展示模式播放中同样要跑自适应：高 DPI 上「超采样 × 全屏」能把单帧像素量顶到 4000px 级，
+    // 不降档就会卡成幻灯片，3D 时钟被拖慢后与视频脱节，表现为「卡住不动、过一会儿跳到后面」。
+    // 用上一帧的真实渲染耗时做判据（出画间隔会被 targetFps 节流污染）。
+    if (isPresentationMode()) {
+      adaptPresentationRenderPerf(frameDtSec, lastRenderViewportMs);
+    }
     if (!playbackActive && !orbitBusy) {
-      adaptPresentationRenderPerf(frameDtSec);
       adaptEditorRenderPerf(frameDtSec);
     }
+    if (plus360LookActive.value && plus360LookRoot) {
+      const moving = isPresentationCameraMoving();
+      syncPlus360CameraLight(plus360LookRoot, camera, frameDtSec, moving);
+      syncPlus360MotionSpec(frameDtSec, moving);
+    }
+    syncGtaoMotionStability(frameDtSec);
+    __mark();
+    const __renderT0 = performance.now();
     renderViewportFrame();
+    lastRenderViewportMs = performance.now() - __renderT0;
+    __mark();
     if (!orbitBusy) {
       syncIntroPresentation();
       updateModelIntroLabelPositions(now);
+      __mark();
+    }
+
+    const __aMs = performance.now() - __aT0;
+    if (typeof window !== "undefined") {
+      (window as any).__qaAniMs = Math.round(__aMs * 100) / 100;
+      const q = (window as any).__qaAniMaxMs;
+      if (!q || __aMs > q) (window as any).__qaAniMaxMs = Math.round(__aMs * 100) / 100;
+      if (__s && __s.length >= 7) {
+        const names = ["clocks", "videoSync", "wallclock", "camera", "preRender", "render", "intro"];
+        const acc = ((window as any).__qaAniPhaseMax ??= {});
+        const accAt = ((window as any).__qaAniPhaseMaxAt ??= {});
+        for (let i = 0; i < names.length && i + 1 < __s.length; i++) {
+          const d = __s[i + 1] - __s[i];
+          if (!(acc[names[i]] >= d)) {
+            acc[names[i]] = Math.round(d * 100) / 100;
+            accAt[names[i]] = Math.round(now);
+          }
+        }
+      }
     }
 
     if (frameDiagT0) {
@@ -4122,6 +5192,8 @@ export function useMovieEditor() {
 
     viewportFpsFrameCount++;
     viewportFpsAccumMs += sinceLastPresent;
+    qaPresentIntervals.push(Math.round(sinceLastPresent * 100) / 100);
+    if (qaPresentIntervals.length > 360) qaPresentIntervals.shift();
     if (viewportFpsAccumMs >= 400) {
       displayFps.value = Math.round(viewportFpsFrameCount / (viewportFpsAccumMs / 1000));
       viewportFpsFrameCount = 0;
@@ -4133,6 +5205,12 @@ export function useMovieEditor() {
   let camTransAdvanceLastAt = 0;
   let afterCameraChapterId: string | null = null;
   let afterCameraCallback: (() => void) | null = null;
+  /** 暂停切章运镜进行中：禁止 wallclock / 视频 seek 把镜头瞬间贴到末帧 */
+  let pauseSwitchCameraActive = false;
+  /** 播放切章运镜进行中：禁止 clip 时钟把镜头瞬间贴到新段起点 */
+  let playSwitchCameraActive = false;
+  /** 用户切章运镜的落点 elapsed（相对目标章 startTime），禁止用其它视频的墙钟去追终点 */
+  let playSwitchLandingElapsed = 0;
 
   function finishCameraAnimationState() {
     if (!controls || !camera) return;
@@ -4150,6 +5228,9 @@ export function useMovieEditor() {
     camTransAdvanceLastAt = 0;
     cameraAnimating = false;
     isCameraTransitioning.value = false;
+    pauseSwitchCameraActive = false;
+    playSwitchCameraActive = false;
+    playSwitchLandingElapsed = 0;
     afterCameraChapterId = null;
     afterCameraCallback = null;
     chapterNavLock.value = false;
@@ -4171,15 +5252,24 @@ export function useMovieEditor() {
       controls.enableDamping = false;
       controls.update();
     }
-    const ep = new THREE.Vector3(...pos);
-    const et = new THREE.Vector3(...tgt);
+    let ep = new THREE.Vector3(...pos);
+    let et = new THREE.Vector3(...tgt);
+    // Plus360：运镜终点夹回车库内部，避免镜头跑到房子外面（屋顶/墙外）。
+    if (plus360LookActive.value && plus360LookRoot) {
+      const clamped = clampPlus360CameraPose(plus360LookRoot, ep, et);
+      ep = clamped.position;
+      et = clamped.target;
+    }
     const dist = camera.position.distanceTo(ep) + controls.target.distanceTo(et);
     const fovDelta = Math.abs(camera.fov - fov);
     if (dur <= 1e-8) {
       snapCam(pos, tgt, fov);
       return;
     }
-    const safeDur = Math.max(dur, CHAPTER_CAMERA_SWITCH_MIN_SEC);
+    const safeDur =
+      dur > 0 && dur < CHAPTER_CAMERA_SWITCH_MIN_SEC
+        ? dur
+        : Math.max(dur, CHAPTER_CAMERA_SWITCH_MIN_SEC);
     if (!forceTransition && dist < 1e-4 && fovDelta < 0.01) {
       snapCam(pos, tgt, fov);
       return;
@@ -4202,8 +5292,28 @@ export function useMovieEditor() {
     camTransAdvanceLastAt = 0;
     cameraAnimating = false;
     isCameraTransitioning.value = false;
-    camera.position.set(pos[0], pos[1], pos[2]);
-    controls.target.set(tgt[0], tgt[1], tgt[2]);
+    let px = pos[0];
+    let py = pos[1];
+    let pz = pos[2];
+    let tx = tgt[0];
+    let ty = tgt[1];
+    let tz = tgt[2];
+    // Plus360：瞬间定位也夹回车库内部。
+    if (plus360LookActive.value && plus360LookRoot) {
+      const clamped = clampPlus360CameraPose(
+        plus360LookRoot,
+        new THREE.Vector3(px, py, pz),
+        new THREE.Vector3(tx, ty, tz)
+      );
+      px = clamped.position.x;
+      py = clamped.position.y;
+      pz = clamped.position.z;
+      tx = clamped.target.x;
+      ty = clamped.target.y;
+      tz = clamped.target.z;
+    }
+    camera.position.set(px, py, pz);
+    controls.target.set(tx, ty, tz);
     camera.fov = fov;
     camera.updateProjectionMatrix();
     camera.lookAt(controls.target);
@@ -4237,7 +5347,7 @@ export function useMovieEditor() {
     const model = models.value.find(m => m.id === modelId);
     for (const [nodeId, nodeCfg] of Object.entries(raw.nodeConfigs)) {
       const displayId = model
-        ? resolveDisplayNodeId(getModelHierarchy(modelId), nodeId)
+        ? resolveDisplayNodeIdCached(modelId, nodeId)
         : nodeId;
       if (modelHasEditsForConfig(getModelConfig(nodeCfg as ModelConfig), def, model ?? null, displayId)) {
         return true;
@@ -4257,7 +5367,7 @@ export function useMovieEditor() {
     if (raw.nodeConfigs) {
       const model = models.value.find(m => m.id === modelId);
       for (const [nodeId, nodeCfg] of Object.entries(raw.nodeConfigs)) {
-        const displayId = resolveDisplayNodeId(getModelHierarchy(modelId), nodeId);
+        const displayId = resolveDisplayNodeIdCached(modelId, nodeId);
         if (!modelHasEditsForConfig(getModelConfig(nodeCfg as ModelConfig), def, model ?? null, displayId)) {
           delete raw.nodeConfigs[nodeId];
         }
@@ -4409,6 +5519,92 @@ export function useMovieEditor() {
       modelHighlightColor: visual.modelHighlightColor,
       intro: visual.intro,
       animation: true
+    };
+  }
+
+  /** 片段外观是否「未显式设置」：缺失，或与默认外观完全一致（旧存盘会写成全默认值） */
+  function clipVisualIsPristine(raw?: Partial<ClipVisualState> | null): boolean {
+    if (!raw || typeof raw !== "object") return true;
+    const v = serializeClipVisual(raw);
+    const d = createDefaultClipVisual();
+    return (
+      v.visible === d.visible &&
+      !v.outline &&
+      !v.wireframe &&
+      !v.highlight &&
+      (v.outlineColor || "") === d.outlineColor &&
+      (v.wireframeColor || "") === d.wireframeColor &&
+      (v.modelHighlightColor || "") === d.modelHighlightColor &&
+      !(v.intro || "")
+    );
+  }
+
+  /**
+   * 播放中一个目标的外观。只认「当前片段」勾选的轮廓/线框/高亮；
+   * 未勾选或根本不在当前片段里的，不得继承章节 nodeConfigs 的效果。
+   */
+  function playbackClipAuthoredVisual(
+    raw: Partial<ClipVisualState> | null | undefined,
+    inActiveClip: boolean,
+    baseCfg?: ModelConfig | null
+  ): ClipVisualState {
+    const d = createDefaultClipVisual();
+    const baseVisible = baseCfg ? getModelConfig(baseCfg).visible !== false : true;
+    if (!inActiveClip) return { ...d, visible: baseVisible };
+    if (!raw || typeof raw !== "object" || clipVisualIsPristine(raw)) {
+      const v = raw && typeof raw === "object" ? serializeClipVisual(raw) : d;
+      return { ...d, visible: v.visible !== false };
+    }
+    const v = serializeClipVisual(raw);
+    return {
+      ...d,
+      visible: v.visible !== false,
+      outline: !!v.outline,
+      wireframe: !!v.wireframe,
+      highlight: !!v.highlight,
+      outlineColor: v.outlineColor || d.outlineColor,
+      wireframeColor: v.wireframeColor || d.wireframeColor,
+      modelHighlightColor: v.modelHighlightColor || d.modelHighlightColor,
+      intro: v.intro || ""
+    };
+  }
+
+  /**
+   * 片段外观 + 章节基础外观合成。
+   *
+   * 显隐：片段未写字段时继承章节。
+   * 轮廓/线框/高亮：片段存盘为默认全关（未设置）时不得继承章节配置；
+   * 片段显式勾选才显示。缺失 clipVisual 的旧数据仍继承章节（避免已设置章节外观丢失）。
+   */
+  function effectiveClipVisual(
+    raw: Partial<ClipVisualState> | null | undefined,
+    baseCfg?: ModelConfig | null
+  ): ClipVisualState {
+    const base = baseCfg ? clipVisualFromModelConfig(baseCfg) : createDefaultClipVisual();
+    if (!raw || typeof raw !== "object") return base;
+    const d = createDefaultClipVisual();
+    if (clipVisualIsPristine(raw)) {
+      const v = serializeClipVisual(raw);
+      return { ...d, visible: v.visible !== false };
+    }
+    const v = serializeClipVisual(raw);
+    const hasOwn = (k: keyof ClipVisualState) => Object.prototype.hasOwnProperty.call(raw, k);
+    const pickColor = (x: string | undefined, dflt: string, b: string) => (!x || x === dflt ? b : x);
+    return {
+      visible: hasOwn("visible") ? v.visible !== false : base.visible,
+      outline: hasOwn("outline") ? !!v.outline : base.outline,
+      wireframe: hasOwn("wireframe") ? !!v.wireframe : base.wireframe,
+      highlight: hasOwn("highlight") ? !!v.highlight : base.highlight,
+      outlineColor: hasOwn("outlineColor")
+        ? pickColor(v.outlineColor, d.outlineColor, base.outlineColor)
+        : base.outlineColor,
+      wireframeColor: hasOwn("wireframeColor")
+        ? pickColor(v.wireframeColor, d.wireframeColor, base.wireframeColor)
+        : base.wireframeColor,
+      modelHighlightColor: hasOwn("modelHighlightColor")
+        ? pickColor(v.modelHighlightColor, d.modelHighlightColor, base.modelHighlightColor)
+        : base.modelHighlightColor,
+      intro: hasOwn("intro") ? v.intro || "" : base.intro
     };
   }
 
@@ -4796,7 +5992,7 @@ export function useMovieEditor() {
 
   function isNodeConfiguredInChapter(cfg: ModelConfig, modelId: string, nodeId: string): boolean {
     if (!cfg.nodeConfigs) return false;
-    const displayId = resolveDisplayNodeId(getModelHierarchy(modelId), nodeId);
+    const displayId = resolveDisplayNodeIdCached(modelId, nodeId);
     return !!(cfg.nodeConfigs[displayId] || cfg.nodeConfigs[nodeId]);
   }
 
@@ -4893,7 +6089,7 @@ export function useMovieEditor() {
     if (!animSegmentsBelongToChapter(selectedChapterId.value)) return false;
     if (selModel.value?.id !== modelId) return false;
     if (nodeId) {
-      return resolveDisplayNodeId(getModelHierarchy(modelId), selModelNodeId.value ?? "") === nodeId;
+      return resolveDisplayNodeIdCached(modelId, selModelNodeId.value ?? "") === nodeId;
     }
     return !selModelNodeId.value;
   }
@@ -5216,7 +6412,7 @@ export function useMovieEditor() {
       }
       const nodeId = child.userData?.nodeId as string | undefined;
       if (!nodeId) return;
-      const displayId = resolveDisplayNodeId(getModelHierarchy(m.id), nodeId);
+      const displayId = resolveDisplayNodeIdCached(m.id, nodeId);
       const nodeCfg = raw?.nodeConfigs?.[displayId] ?? raw?.nodeConfigs?.[nodeId];
       const nodeEdited =
         nodeCfg &&
@@ -5233,9 +6429,8 @@ export function useMovieEditor() {
 
     if (raw?.nodeConfigs) {
       const seenDisplayIds = new Set<string>();
-      const tree = getModelHierarchy(m.id);
       for (const [nodeId, nodeCfg] of Object.entries(raw.nodeConfigs)) {
-        const displayId = resolveDisplayNodeId(tree, nodeId);
+        const displayId = resolveDisplayNodeIdCached(m.id, nodeId);
         if (seenDisplayIds.has(displayId)) continue;
         seenDisplayIds.add(displayId);
         const merged = { ...def, ...nodeCfg } as ModelConfig;
@@ -5262,6 +6457,7 @@ export function useMovieEditor() {
   function applyChapterVisibilityOnly(ch: Chapter) {
     const def = createDefaultModelConfig();
     let anyHidden = false;
+    qaFlow("visibility", { chapterId: ch.id, chapterName: ch.name });
     for (const m of models.value) {
       const root = meshes.get(m.id);
       if (!root) continue;
@@ -5308,7 +6504,7 @@ export function useMovieEditor() {
           return;
         }
         const nodeId = child.userData.nodeId as string;
-        const displayId = resolveDisplayNodeId(tree, nodeId);
+        const displayId = resolveDisplayNodeIdCached(m.id, nodeId);
         const nodeCfg = raw?.nodeConfigs?.[displayId] ?? raw?.nodeConfigs?.[nodeId];
         if (
           nodeCfg &&
@@ -5328,6 +6524,7 @@ export function useMovieEditor() {
       syncModelConfigOutlinePass();
       invalidatePickMeshCache();
     }
+    qaFlow("visibility-done", { chapterId: ch.id, anyHidden });
   }
 
   /** 片段编辑预览态：不用「全部片段投影」刷视口，只叠当前活动片段 */
@@ -5428,6 +6625,8 @@ export function useMovieEditor() {
       applyChapterVisibilityOnly(ch);
       applyChapterClipVisualsAtElapsed(ch, elapsedSec, { force: true });
     }
+    // 全量应用已把本章外观写入场景：同步签名缓存；若本次跳过描边重建，置空以便下次切章补齐
+    chapterFxAppliedSignature = options?.skipOutlineRebuild ? "" : chapterFxSignature(ch);
     if (!options?.skipOverlaySync) {
       invalidatePickMeshCache();
       syncTransformVisualOverlays();
@@ -5443,23 +6642,17 @@ export function useMovieEditor() {
   }
 
   function getChapterCameraTransitionSec(ch: Chapter) {
-    const sec = ch.camera.transitionSec;
+    const sec = ch.camera?.transitionSec;
     return typeof sec === "number" && sec > 0 ? sec : CHAPTER_CAMERA_TRANSITION_SEC;
   }
 
-  type ChapterCameraSwitchMode = "edit" | "playback" | "auto";
+  type ChapterCameraSwitchMode = "edit" | "playback" | "auto" | "pauseSwitch";
 
   function getChapterCameraSwitchDuration(ch: Chapter, _mode?: ChapterCameraSwitchMode) {
-    if (_mode === "playback" && (viewOnly.value || isPreviewMode.value)) {
-      // 展示页播放中切章：几乎瞬切运镜，避免「停约 1 秒」体感。
-      if (presentationPlaybackSession.intent === "play" && !presentationUserWantsPaused) {
-        return Math.min(0.08, CHAPTER_CAMERA_SWITCH_MIN_SEC);
-      }
+    if (_mode === "edit") {
+      return CHAPTER_CAMERA_SWITCH_EDIT_SEC;
     }
-    if (_mode === "playback" && !viewOnly.value && !isPreviewMode.value) {
-      // 编辑播放切章：短过渡，禁止 0.5s 运镜把已套上的片段镜头再拖回去
-      return 0.08;
-    }
+    // 播放/暂停切章都按节点 authored 运镜，禁止 0.08s 瞬切
     return Math.max(CHAPTER_CAMERA_SWITCH_MIN_SEC, getChapterCameraTransitionSec(ch));
   }
 
@@ -5565,13 +6758,10 @@ export function useMovieEditor() {
   function shouldSyncProgressFromVideo(v: HTMLVideoElement, seekLocked: boolean): boolean {
     if (v.seeking) return false;
     if (viewOnly.value || isPreviewMode.value) {
-      if (
-        presentationPlaybackSession.phase === "seeking" ||
-        presentationSeekTargetTime != null
-      ) {
+      if (playbackJumpSeekPending || presentationPlaybackSession.phase === "seeking") {
         const target = presentationSeekTargetTime ?? presentationPlaybackSession.targetTime;
         if (!canAdoptPresentationVideoTime(v, target)) return false;
-        presentationSeekTargetTime = null;
+        clearPlaybackSeekTarget();
       }
       // Pause intent must never follow a free-running media clock (stale play race).
       if (presentationPlaybackSession.intent === "pause") {
@@ -5589,13 +6779,270 @@ export function useMovieEditor() {
     if (isPresentationSeekRollback(v.currentTime, currentTime.value)) return false;
     if (presentationSeekTargetTime != null) {
       const target = presentationSeekTargetTime;
-      if (!canAdoptPresentationVideoTime(v, target) && Math.abs(v.currentTime - target) > 0.35) {
-        return false;
+      if (canAdoptPresentationVideoTime(v, target)) {
+        clearPlaybackSeekTarget();
+        return true;
       }
-      if (Math.abs(v.currentTime - target) <= 0.35) presentationSeekTargetTime = null;
-      else return false;
+      if (Math.abs(v.currentTime - target) <= 0.35) {
+        clearPlaybackSeekTarget();
+        return true;
+      }
+      return false;
     }
     return true;
+  }
+
+  function clearPlaybackSeekTarget() {
+    presentationSeekTargetTime = null;
+    playbackJumpSeekPending = false;
+  }
+
+  function peekPlayThroughTime(): number | null {
+    return playThroughClock ? playThroughClock.time : null;
+  }
+
+  function startPlayThroughClock(timelineTime: number) {
+    playThroughClock = {
+      time: timelineTime,
+      lastNow: performance.now(),
+      origin: timelineTime,
+    catchUpSent: false,
+    lastVideoTime: null,
+    stableTicks: 0,
+    lastCatchUpAt: 0
+    };
+    skipHeavyMeshResyncUntil = performance.now() + 900;
+  }
+
+  function shouldSkipHeavyPlaybackResync() {
+    return peekPlayThroughTime() != null || performance.now() < skipHeavyMeshResyncUntil;
+  }
+
+  function stopPlayThroughClock() {
+    playThroughClock = null;
+    if (typeof window !== "undefined") {
+      (window as any).__movieEditorPlayThrough = null;
+    }
+  }
+
+  function noteEditorPlayIntent() {
+    editorUserWantsPaused = false;
+  }
+
+  function noteEditorPauseIntent() {
+    editorUserWantsPaused = true;
+    isPlaying.value = false;
+    presentationExpectPlaying = false;
+    stopPlayThroughClock();
+    clearDeferredMediaSeek();
+    clearPlaybackSeekTarget();
+  }
+
+  function isPlayIntentActive(video?: HTMLVideoElement | null): boolean {
+    if (viewOnly.value || isPreviewMode.value) {
+      return (
+        presentationPlaybackSession.intent === "play" &&
+        !presentationUserWantsPaused &&
+        presentationPlaybackSession.phase !== "paused" &&
+        presentationPlaybackSession.phase !== "ended"
+      );
+    }
+    if (editorUserWantsPaused) return false;
+    const v = video ?? videoEl.value;
+    // Test.md：编辑器用 isPlaying（用户意图），不要把 seek 中的 video.paused 当成暂停。
+    if (isPlaying.value) return true;
+    return !!(v && !v.paused && !v.ended);
+  }
+
+  /** 播放切章/seek 触发的媒体 pause，不是用户点暂停（用例 23：继续播） */
+  function isEditorSeekPauseNoise(): boolean {
+    if (editorUserWantsPaused) return false;
+    const video = videoEl.value;
+    if (video && (video.ended || (Number(video.duration) > 0 && video.currentTime >= video.duration - 0.08))) {
+      return false;
+    }
+    // 用户要播：媒体 pause 一律当 seek/缓冲噪声，禁止把 isPlaying 打掉（用例 23）
+    if (isPlaying.value) return true;
+    if (presentationChapterTransition || videoChapterSyncPaused) return true;
+    if (playbackJumpSeekPending || (video && video.seeking)) return true;
+    return false;
+  }
+
+  function isUserChapterCameraSwitchActive() {
+    return !!(playSwitchCameraActive || pauseSwitchCameraActive || camTrans);
+  }
+
+  /** play-through（3D 墙钟）与 video 时钟对齐参数。差值很小时直接交接，中等差值用有界速率收敛。 */
+  const PLAY_THROUGH_ALIGN_EPS = 0.06; // 差值 ≤ 此值：视为对齐，可安全交接给视频时钟
+  const PLAY_THROUGH_SLEW_RATE = 0.6; // 每秒最多修正 0.6s（且每帧 ≤ 0.9*dt），保证 3D 时钟单调前进
+  const PLAY_THROUGH_SEEK_GAP = 0.6; // 差值超过此值：让「视频」一次性前追到墙钟，而不是把 3D 倒回
+
+  function syncPlayThroughClockUi() {
+    if (!playThroughClock) return;
+    if (viewOnly.value || isPreviewMode.value) {
+      presentationPlaybackSession.committedTime = playThroughClock.time;
+      if (presentationPlaybackSession.phase === "seeking") {
+        presentationPlaybackSession.phase = "playing";
+      }
+    }
+    currentTime.value = playThroughClock.time;
+    if (typeof window !== "undefined") {
+      (window as any).__movieEditorPlayThrough = {
+        time: playThroughClock.time,
+        origin: playThroughClock.origin,
+        seeking: !!(videoEl.value && videoEl.value.seeking),
+        paused: !!(videoEl.value && videoEl.value.paused)
+      };
+    }
+  }
+
+  /**
+   * play-through（3D 墙钟）与 video 时钟对齐。
+   *
+   * 关键修复：切章 seek 落点后，video 常比墙钟落后 0.1–3s。旧实现一旦 |vt-live| ≤ 0.4 就把 3D
+   * 时钟直接切成 video.currentTime —— 动画时间瞬间「回退」，模型一帧内瞬移（实测四元数单帧跳变
+   * 是中位数的 570 倍）。这正是用户看到的「切换抖一下/一闪一闪」「卡住后直接跳到后面」。
+   *
+   * 现在：小幅差用有界速率平滑收敛（3D 时钟永不回退），大幅差才让视频一次性前追到墙钟。
+   */
+  function tryAdoptPlayThroughFromVideo(video: HTMLVideoElement, dt: number) {
+    if (!playThroughClock) return;
+    if (video.seeking) return;
+    // 运镜未完成时不能把 play-through 交给仍停在 0 的新媒体，否则自动切到第一章并瞬切镜头。
+    if (isUserChapterCameraSwitchActive()) return;
+    const live = playThroughClock.time;
+    const vt = video.currentTime;
+    if (!Number.isFinite(vt)) return;
+  const prevVt = playThroughClock.lastVideoTime;
+  playThroughClock.lastVideoTime = vt;
+  const mediaAdvancing = prevVt != null && vt > prevVt + 0.001;
+  const mediaPlayable =
+    !video.paused &&
+    !video.ended &&
+    video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+  if (mediaPlayable && mediaAdvancing) {
+    playThroughClock.stableTicks = Math.min(playThroughClock.stableTicks + 1, 8);
+  } else {
+    playThroughClock.stableTicks = 0;
+  }
+    if (isPresentationSeekRollback(vt, live)) return;
+    // 交互切章 seek 未落地：视频仍停在上一章时间。绝不能把 3D 墙钟往旧 currentTime 上靠，
+    // 否则动画/运镜会一边播目标章、一边被旧时钟拖回去（表现为乱套、卡住再跳段）。
+    if (
+      playbackJumpSeekPending &&
+      presentationSeekTargetTime != null &&
+      !canAdoptPresentationVideoTime(video, presentationSeekTargetTime)
+    ) {
+      const seekGap = live - vt;
+      if (Math.abs(seekGap) > PLAY_THROUGH_SEEK_GAP) {
+        const now = performance.now();
+        if (!playThroughClock.catchUpSent || now - playThroughClock.lastCatchUpAt > 550) {
+          playThroughClock.catchUpSent = true;
+          playThroughClock.lastCatchUpAt = now;
+          const dur = Number(video.duration);
+          const seekTo = Number.isFinite(dur) && dur > 0 ? Math.min(live, dur - 0.05) : live;
+          try {
+            video.currentTime = seekTo;
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      syncPlayThroughClockUi();
+      return;
+    }
+    const gap = live - vt; // >0：3D 领先视频
+    if (Math.abs(gap) <= PLAY_THROUGH_ALIGN_EPS) {
+    // 仅当媒体确认在前进时才交接；否则会在 buffering 卡住时把 3D 一起冻住。
+    if (playThroughClock.stableTicks < 2) {
+      syncPlayThroughClockUi();
+      return;
+    }
+    // 已对齐：交接给视频时钟（差值 ≤60ms，视觉上连续）
+      stopPlayThroughClock();
+      clearPlaybackSeekTarget();
+      const aligned = Math.max(live, vt);
+      if (viewOnly.value || isPreviewMode.value) {
+        presentationPlaybackSession.committedTime = aligned;
+      }
+      currentTime.value = aligned;
+      return;
+    }
+    if (Math.abs(gap) <= PLAY_THROUGH_SEEK_GAP) {
+      // 平滑收敛：每帧最多修正 min(速率*dt, 0.9*dt)，保证时钟仍单调前进，绝不回退
+      const maxStep = Math.min(PLAY_THROUGH_SLEW_RATE * dt, dt * 0.9);
+      playThroughClock.time += Math.max(-maxStep, Math.min(maxStep, -gap));
+      syncPlayThroughClockUi();
+      return;
+    }
+    if (gap > 0) {
+      // 大跨度落后（seek/缓冲）：保留 3D 墙钟，让视频一次性前追到墙钟，绝不把 3D 倒回段首。
+    const now = performance.now();
+    if (!playThroughClock.catchUpSent || now - playThroughClock.lastCatchUpAt > 550) {
+        playThroughClock.catchUpSent = true;
+      playThroughClock.lastCatchUpAt = now;
+        const dur = Number(video.duration);
+        const seekTo = Number.isFinite(dur) && dur > 0 ? Math.min(live, dur - 0.05) : live;
+        try {
+          video.currentTime = seekTo;
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
+    }
+    // 视频领先墙钟：同样有界快进 3D 追上，避免瞬间前跳
+    const maxStep = Math.min(PLAY_THROUGH_SLEW_RATE * dt, dt * 0.9);
+    playThroughClock.time += Math.min(maxStep, -gap);
+    syncPlayThroughClockUi();
+  }
+
+  function advancePlayThroughClock(now: number) {
+    if (!playThroughClock) return;
+    const video = videoEl.value;
+    if (!isPlayIntentActive(video)) {
+      stopPlayThroughClock();
+      return;
+    }
+    const dt = Math.min(0.05, Math.max(0, (now - playThroughClock.lastNow) / 1000));
+    playThroughClock.lastNow = now;
+    const rate = Number(playbackRate.value) || 1;
+    const dur =
+      (Number(duration.value) > 0 ? Number(duration.value) : 0) ||
+      (video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity);
+    const next = playThroughClock.time + dt * rate;
+    // 换视频后 duration 可能仍是上一条，禁止把刚切过去的目标时间夹回去。
+    const cap = dur > 0 ? Math.max(dur, playThroughClock.origin, playThroughClock.time) : Infinity;
+    playThroughClock.time = Math.min(cap, next);
+    if (viewOnly.value || isPreviewMode.value) {
+      presentationPlaybackSession.committedTime = playThroughClock.time;
+      if (presentationPlaybackSession.phase === "seeking") {
+        presentationPlaybackSession.phase = "playing";
+      }
+    }
+    currentTime.value = playThroughClock.time;
+    syncClipProgressFromVideoTime(playThroughClock.time);
+    if (typeof window !== "undefined") {
+      (window as any).__movieEditorPlayThrough = {
+        time: playThroughClock.time,
+        origin: playThroughClock.origin,
+        seeking: !!(video && video.seeking),
+        paused: !!(video && video.paused)
+      };
+    }
+    if (video) tryAdoptPlayThroughFromVideo(video, dt);
+  }
+
+  function pinPlaybackSeekTarget(target: number, video?: HTMLVideoElement | null) {
+    const v = video ?? videoEl.value;
+    const alreadyThere =
+      !!v && Number.isFinite(v.currentTime) && Math.abs(v.currentTime - target) <= 0.25;
+    if (alreadyThere) {
+      clearPlaybackSeekTarget();
+      return;
+    }
+    presentationSeekTargetTime = target;
+    playbackJumpSeekPending = true;
   }
 
   function commitPresentationSeekTarget(
@@ -5603,10 +7050,9 @@ export function useMovieEditor() {
     video?: HTMLVideoElement | null
   ): number {
     const v = video ?? videoEl.value;
-    presentationSeekTargetTime = target;
     currentTime.value = target;
-    if (v && isSeekNearTarget(v, target)) {
-      presentationSeekTargetTime = null;
+    pinPlaybackSeekTarget(target, v);
+    if (presentationSeekTargetTime == null && v) {
       currentTime.value = v.currentTime;
       return v.currentTime;
     }
@@ -5690,6 +7136,21 @@ export function useMovieEditor() {
     return chapterBelongsToActiveVideo(ch) ? ch : null;
   }
 
+  /**
+   * seek pin 只在「还没播到目标章」时有效：
+   * - 向前跳：时钟仍小于目标 startTime
+   * - 向后跳：跳转未完成，且时钟仍停在目标 endTime 之后
+   * 时钟已落入目标章，或播放已自动越过 endTime，必须放开，改跟时间轴执行该时刻的章节/片段数据。
+   */
+  function isSeekPinActive(pin: Chapter | null, timelineT: number): boolean {
+    if (!pin || !Number.isFinite(timelineT)) return false;
+    if (isChapterInPlaybackRange(pin, timelineT)) return false;
+    if (timelineT < pin.startTime - CHAPTER_TIME_EPS) return true;
+    const jumpHold =
+      playbackJumpSeekPending || performance.now() < editPlaybackManualCutUntil;
+    return jumpHold && timelineT >= pin.endTime - CHAPTER_TIME_EPS;
+  }
+
   function pinChapterPlayback(ch: Chapter | null) {
     if (!ch) {
       chapterSeekPinId = null;
@@ -5720,19 +7181,14 @@ export function useMovieEditor() {
       ? chapterPlayTarget.value
       : null;
     const seekPin = resolveChapterSeekPin();
-    if (seekPin) {
-      if (isChapterInPlaybackRange(seekPin, timelineT)) {
-        chapterSeekPinId = null;
-      } else {
-        return seekPin;
-      }
+    if (isSeekPinActive(seekPin, timelineT)) {
+      return seekPin;
     }
-    // 仅当时间仍早于目标章（seek 未到位）时钉住；已落入或已越过则跟视频走
-    if (
-      pinned &&
-      !isChapterInPlaybackRange(pinned, timelineT) &&
-      timelineT < pinned.startTime - CHAPTER_TIME_EPS
-    ) {
+    if (seekPin) {
+      // 已落入目标章，或已自动播过该章：清 pin，跟媒体时钟走。
+      chapterSeekPinId = null;
+    }
+    if (pinned && isSeekPinActive(pinned, timelineT)) {
       return pinned;
     }
 
@@ -5877,8 +7333,8 @@ export function useMovieEditor() {
       presentationPlaybackSession.phase = "playing";
       presentationExpectPlaying = true;
       isPlaying.value = true;
-      if (canAdoptPresentationVideoTime(video, target)) {
-        presentationSeekTargetTime = null;
+      if (canAdoptPresentationVideoTime(video, target) || !video.seeking) {
+        clearPlaybackSeekTarget();
         presentationPlaybackSession.committedTime = video.currentTime;
       }
       return;
@@ -5934,6 +7390,8 @@ export function useMovieEditor() {
   }
 
   function resolvePresentationPlaybackTime(v?: HTMLVideoElement | null): number {
+    const live = peekPlayThroughTime();
+    if (live != null) return live;
     if (viewOnly.value || isPreviewMode.value) {
       return presentationDisplayTime.value;
     }
@@ -5941,13 +7399,13 @@ export function useMovieEditor() {
     if (isPresentationSeekLocked()) {
       return presentationSeekTargetTime ?? currentTime.value;
     }
-    if (presentationSeekTargetTime != null) {
-      if (
-        video &&
-        isSeekNearTarget(video, presentationSeekTargetTime) &&
-        !isPresentationSeekRollback(video.currentTime, presentationSeekTargetTime)
-      ) {
-        presentationSeekTargetTime = null;
+    if (presentationSeekTargetTime != null && video) {
+      if (canAdoptPresentationVideoTime(video, presentationSeekTargetTime)) {
+        clearPlaybackSeekTarget();
+        return video.currentTime;
+      }
+      if (!video.seeking && !playbackJumpSeekPending) {
+        clearPlaybackSeekTarget();
         return video.currentTime;
       }
       return presentationSeekTargetTime;
@@ -6026,13 +7484,14 @@ export function useMovieEditor() {
     // 暂停只跟用户选中（selected* 是 ref，进度条章节名才能刷新）。
     // 播放中才跟 pin / 媒体时钟，避免 seek 失败停在 0 时把高亮打回第一章。
     const videoFollowing =
-      mediaPlaying &&
+      (mediaPlaying || isPlaying.value) &&
       (!!chapterPlayTarget.value || !!chapterSeekPinId || !!isPlaying.value);
     if (videoFollowing) {
+      const t = peekPlayThroughTime() ?? video?.currentTime ?? currentTime.value;
       const seekPin = resolveChapterSeekPin();
-      if (seekPin) return seekPin.id;
-      if (chapterPlayTarget.value) return chapterPlayTarget.value.id;
-      const t = video?.currentTime ?? currentTime.value;
+      if (isSeekPinActive(seekPin, t)) return seekPin!.id;
+      const playTarget = chapterPlayTarget.value;
+      if (playTarget && isSeekPinActive(playTarget, t)) return playTarget.id;
       const playable = getPlaybackChapterAtTime(t);
       if (playable) return playable.id;
     }
@@ -6084,20 +7543,20 @@ export function useMovieEditor() {
     chapterPlayTarget.value = playableForTarget;
     lastPresentationAutoSwitchChapterId = playableForTarget.id;
     syncPresentationUiFromChapter(navForTarget, target);
-    applyChapterCameraForNav(navForTarget, "playback");
     const keepPlaying =
       presentationPlaybackSession.intent === "play" && !presentationUserWantsPaused;
-    // 播放中切章：跳过昂贵描边重建，优先立刻出画面与续播。
-    syncChapterVisualState(playableForTarget, Math.max(0, target - playableForTarget.startTime), {
-      skipOutlineRebuild: keepPlaying,
-      skipOverlaySync: false,
-      immediatePresent: true,
-      forcePlaybackVisuals: true
+    applyChapterCameraForNav(
+      keepPlaying ? navForTarget : playableForTarget,
+      keepPlaying ? "playback" : "pauseSwitch",
+      keepPlaying ? Math.max(0, target - playableForTarget.startTime) : undefined
+    );
+    applyInteractiveChapterVisual(playableForTarget, target, {
+      skipCamera: true,
+      keepPlaying
     });
     if (!keepPlaying && chapterNeedsOutlineRebuild(playableForTarget)) {
       refreshChapterOutlines(playableForTarget);
     }
-    renderViewportFrame();
   }
 
   type PresentationPlaybackCommand = {
@@ -6119,7 +7578,7 @@ export function useMovieEditor() {
       requestId,
       autoAdvance: false
     });
-    presentationSeekTargetTime = null;
+    clearPlaybackSeekTarget();
     presentationExpectPlaying = false;
     presentationUserWantsPaused = true;
     clearPlaybackSeekLocks();
@@ -6167,14 +7626,16 @@ export function useMovieEditor() {
       autoAdvance: false
     });
 
-    presentationSeekTargetTime = targetTime;
+    pinPlaybackSeekTarget(targetTime, video);
     presentationExpectPlaying = command.intent === "play";
     presentationUserWantsPaused = command.intent === "pause";
     chapterAutoNext.value = false;
     clearPresentationResumeTimer();
-    // 覆盖常见移动端 seek 耗时，防止切章过程中旧时钟触发片尾循环。
-    presentationManualNavUntil = performance.now() + 900;
-    presentationChapterCooldownUntil = performance.now() + 220;
+    // 仅真正跳转时钉住导航；原地续播不要挡自动切章。
+    if (playbackJumpSeekPending) {
+      presentationManualNavUntil = performance.now() + 900;
+      presentationChapterCooldownUntil = performance.now() + 220;
+    }
 
     if (navChapter && isChapterInPlaybackRange(navChapter, targetTime)) {
       applyPresentationChapterAtTime(targetTime, navChapter);
@@ -6216,22 +7677,24 @@ export function useMovieEditor() {
       presentationPlaybackSession.committedTime = mediaIsUsable ? video.currentTime : targetTime;
       if (intent === "pause") {
         presentationPlaybackSession.phase = "paused";
-        presentationSeekTargetTime = mediaIsUsable ? null : targetTime;
+        if (mediaIsUsable) clearPlaybackSeekTarget();
+        else pinPlaybackSeekTarget(targetTime, video);
         syncPresentationUiFromTimeline(targetTime);
         return;
       }
       if (!video.paused && !video.ended) {
         presentationPlaybackSession.phase = "playing";
-        if (mediaIsUsable) {
-          presentationSeekTargetTime = null;
+        // 已在播且未 seeking：跟直播钟，禁止把末帧锚点钉回去（否则进度条冻住再跳秒）。
+        if (mediaIsUsable || !video.seeking) {
+          clearPlaybackSeekTarget();
           presentationPlaybackSession.committedTime = video.currentTime;
         } else {
-          presentationSeekTargetTime = targetTime;
+          pinPlaybackSeekTarget(targetTime, video);
         }
         return;
       }
-      presentationPlaybackSession.phase = "blocked";
-      presentationSeekTargetTime = targetTime;
+      // play() 仍在路上：保持 playing，按钮立刻是暂停态；后台 recover 续播。
+      presentationPlaybackSession.phase = "playing";
       void recoverPresentationPlaybackAfterUnexpectedPause();
     };
 
@@ -6264,15 +7727,14 @@ export function useMovieEditor() {
           playPromise = null;
         }
         if (needsSeek) {
-          try {
-            video.currentTime = targetTime;
-          } catch {
-            /* keep optimistic target */
-          }
+          startPlayThroughClock(targetTime);
+          scheduleDeferredMediaSeek(targetTime, true);
         }
         // 立刻放锁 + 乐观 playing，列表/左右键切换立即有反馈。
+        // 播放中大跨度 video.currentTime= 会堵 0.6–1.3s，3D 走 play-through。
         presentationPlaybackSession.phase = "playing";
-        presentationPlaybackSession.committedTime = targetTime;
+        presentationPlaybackSession.committedTime = needsSeek ? targetTime : video.currentTime;
+        if (!needsSeek) clearPlaybackSeekTarget();
         presentationExpectPlaying = true;
         isPlaying.value = true;
         releaseMediaLocks();
@@ -6280,10 +7742,6 @@ export function useMovieEditor() {
         // 后台补齐：seek 落点后再确认 play，绝不挡住交互。
         void (async () => {
           if (abandonIfStale()) return;
-          if (needsSeek) {
-            await waitForPresentationSeekSettle(video, targetTime, requestId, 280);
-            if (abandonIfStale()) return;
-          }
           try {
             if (playPromise) await playPromise.catch(() => undefined);
             if (abandonIfStale()) return;
@@ -6376,21 +7834,13 @@ export function useMovieEditor() {
     if (targetIdx < 0 || targetIdx >= nav.length) return;
 
     const targetChapter = nav[targetIdx];
-    const targetTime = targetChapter.startTime;
-    cutPlaybackToTime(targetTime, targetChapter, {
-      keepPlaying: presentationPlaybackSession.intent === "play"
-    });
-    presentationPlaybackSession.navChapterId = targetChapter.id;
-    presentationPlaybackSession.playableChapterId = targetChapter.id;
-    presentationPlaybackSession.targetTime = targetTime;
-    presentationPlaybackSession.committedTime = targetTime;
-    presentationUiChapterId.value = targetChapter.id;
-    const navIdx = nav.findIndex(ch => ch.id === targetChapter.id);
-    if (navIdx >= 0) presentationNavIndex.value = navIdx;
-    currentTime.value = targetTime;
-    presentationSeekTargetTime = targetTime;
-    selectedNodeId.value = targetChapter.id;
-    selectedChapterId.value = targetChapter.id;
+    const keepPlaying = presentationPlaybackSession.intent === "play";
+    const targetTime = keepPlaying
+      ? targetChapter.startTime
+      : chapterLastFrameTime(targetChapter);
+    // cutPlaybackToTime already commits session / UI / selection / seek pin — do not
+    // re-assign the same Vue refs here (double flush caused 100ms+ longtasks per cut).
+    cutPlaybackToTime(targetTime, targetChapter, { keepPlaying });
   }
 
   function syncPresentationPlayStateFromVideo(v: HTMLVideoElement) {
@@ -6419,7 +7869,7 @@ export function useMovieEditor() {
   }
 
   function syncPresentationPlaybackFromVideo(v: HTMLVideoElement) {
-    if (!viewOnly.value && !isPreviewMode.value && v.paused) return;
+    if (!viewOnly.value && !isPreviewMode.value && v.paused && peekPlayThroughTime() == null) return;
     if (isPresentationSeekLocked()) return;
     // Pause / seeking: never follow a free-running media clock for chapter visuals.
     if (
@@ -6430,13 +7880,30 @@ export function useMovieEditor() {
       return;
     }
 
+    if (isUserChapterCameraSwitchActive()) {
+      const pinned =
+        (afterCameraChapterId
+          ? chapters.value.find(c => c.id === afterCameraChapterId)
+          : null) ??
+        chapterPlayTarget.value ??
+        selectedChapter.value ??
+        null;
+      if (pinned) {
+        const live = peekPlayThroughTime() ?? currentTime.value;
+        const elapsed = isChapterInPlaybackRange(pinned, live)
+          ? getChapterAnimElapsed(pinned, live)
+          : playSwitchLandingElapsed;
+        applyChapterWallclockFrame(pinned, elapsed, { skipCamera: true });
+      }
+      return;
+    }
+
     const playbackTime = resolvePresentationPlaybackTime(v);
     const playable = resolvePlaybackChapterAtTime(playbackTime);
     if (!playable || !isChapterInPlaybackRange(playable, playbackTime)) {
       if (chapterPlayTarget.value) chapterPlayTarget.value = null;
       return;
     }
-    const navChapter = resolvePresentationNavChapter(playable);
     const isPresentation = viewOnly.value || isPreviewMode.value;
     const elapsed = getChapterAnimElapsed(playable, playbackTime);
 
@@ -6463,36 +7930,33 @@ export function useMovieEditor() {
       return;
     }
     lastPresentationAutoSwitchChapterId = playable.id;
+    qaFlow("chapter-changed:presentation", {
+      chapterId: playable.id,
+      chapterName: playable.name,
+      playbackTime,
+      videoCurrent: v.currentTime,
+      playThrough: peekPlayThroughTime(),
+      before: lastPresentationAutoSwitchChapterId,
+      playTarget: chapterPlayTarget.value?.id ?? null
+    });
 
     const resolved = resolveChapter(playable);
     if (!resolved) return;
     playingIdx.value = resolved.idx;
-    applyChapterCameraForNav(navChapter, "playback");
-    if (!isPresentation) {
-      editPlaybackCameraChapterId = playable.id;
-      // 编辑态自动切章：只先写可见性，mesh 由 syncVideoDrivenChapterMesh 统一写入
-      editPlaybackSyncChapterId = null;
-      chAnimChapterId = null;
-      applyChapterVisibilityOnly(playable);
-      if (chapterNeedsOutlineRebuild(playable)) {
-        refreshChapterOutlines(playable);
-      }
-      renderViewportFrame();
-      return;
-    }
-
-    // 展示/预览切章：必须整章 visual + 描边，否则进度条播放不触发模型动画
-    // forcePlaybackVisuals：强制走 clips 缓存，与编辑墙钟效果一致
-    syncChapterVisualState(playable, elapsed, {
-      skipOutlineRebuild: false,
-      skipOverlaySync: false,
-      immediatePresent: true,
-      forcePlaybackVisuals: true
-    });
-    if (chapterNeedsOutlineRebuild(playable)) {
-      refreshChapterOutlines(playable);
-    }
-    if (!v.paused && (chapterHasAnimation(playable) || chapterHasAnyModelEdits(playable))) {
+    selectedChapterId.value = playable.id;
+    selectedNodeId.value = playable.id;
+    skipHeavyMeshResyncUntil = performance.now() + 900;
+    editPlaybackCameraChapterId = playable.id;
+    // 自动跨段：不要开章节运镜（会挡住 clip 运镜 0.5–1.5s，看起来像卡死/镜位错）。
+    applyChapterVisibilityOnly(playable);
+    applyChapterWallclockFrame(playable, elapsed);
+    applyChapterNodeAppearance(playable, { playback: true, forceClearStale: true, elapsed });
+    renderViewportFrame();
+    if (
+      isPresentation &&
+      !v.paused &&
+      (chapterHasAnimation(playable) || chapterHasAnyModelEdits(playable))
+    ) {
       ensureVideoSyncedChapterAnimation();
     }
   }
@@ -6500,15 +7964,10 @@ export function useMovieEditor() {
   function isPresentationTimelineSegmentCurrent(segmentIdx: number): boolean {
     const segs = timelineChapters.value;
     if (segmentIdx < 0 || segmentIdx >= segs.length) return false;
-    const video = videoEl.value;
-    const playing = !!video && !video.paused && !video.ended;
     const activeId = getActiveChapterIdForUi();
-    if (!playing && activeId) return segs[segmentIdx]?.id === activeId;
-    const idx = findChIdx(currentTime.value);
-    if (idx >= 0) return idx === segmentIdx;
-    if (playing) return false;
     if (activeId) return segs[segmentIdx]?.id === activeId;
-    return false;
+    const idx = findChIdx(currentTime.value);
+    return idx === segmentIdx;
   }
 
   /** UI-only: list / nav highlight. Must never write PlaybackSession (command owns that). */
@@ -6584,9 +8043,14 @@ export function useMovieEditor() {
 
   function chapterListFillPct(ch: Chapter) {
     if (ch.parentId && activeVideoId.value && ch.parentId !== activeVideoId.value) return 0;
-    if (chAnimWallclock && totalPlaying.value && chAnimChapterId === ch.id) {
-      const dur = Math.max(0.1, clipPlayDuration.value || 0);
-      return Math.max(0, Math.min(100, (clipPlayElapsed.value / dur) * 100));
+    if (chAnimWallclock && totalPlaying.value && chAnimChapterId) {
+      if (ch.id === chAnimChapterId) {
+        const dur = Math.max(0.1, clipPlayDuration.value || 0);
+        return Math.max(0, Math.min(100, (clipPlayElapsed.value / dur) * 100));
+      }
+      const playing = chapters.value.find(c => c.id === chAnimChapterId);
+      if (playing && ch.endTime <= playing.startTime + CHAPTER_TIME_EPS) return 100;
+      return 0;
     }
     const t = currentTime.value;
     if (!Number.isFinite(t) || ch.endTime <= ch.startTime) return 0;
@@ -6743,9 +8207,9 @@ export function useMovieEditor() {
         forceElapsed: previewAnimation ? 0 : playingVideo || visualElapsed !== undefined ? elapsed : hasEdits ? undefined : 0,
         immediatePresent: true
       });
-      if (chapterNeedsOutlineRebuild(ch)) {
-        refreshChapterOutlines(ch);
-      }
+      maybeRefreshChapterOutlines(ch, {
+        deferWhenBusy: playingVideo || !!chapterPlayTarget.value
+      });
     }
     invalidatePickMeshCache();
     syncTransformVisualOverlays();
@@ -6811,6 +8275,7 @@ export function useMovieEditor() {
   }
 
   function resetAllModelsToDefault() {
+    qaFlow("reset-all-default");
     for (const m of models.value) resetModelTreeToDefault(m);
     invalidatePickMeshCache();
     syncTransformVisualOverlays();
@@ -6875,37 +8340,76 @@ export function useMovieEditor() {
   /** 编辑态：timeupdate 同步 UI + 运镜；mesh 由 syncVideoDrivenChapterMesh 负责 */
   function syncEditModePlaybackFromVideo(v: HTMLVideoElement) {
     const t = currentTime.value;
-    const ci = findChIdx(t);
+    // 播放意图跟时间轴高亮；暂停后固定在用户选中的动画。
+    // 视频可能仍停在旧时刻（play-through 驱动 3D），不能用 video.paused 挡住自动切章。
+    const followTimeline = isPlayIntentActive(v) && !v.ended;
+    const ch = followTimeline ? getPlaybackChapterAtTime(t) : null;
+    const ci = ch ? getTimelineChapterIndex(ch) : findChIdx(t);
     playingIdx.value = ci;
 
-    // 仅在真正播放时跟时间轴切换高亮；暂停后固定在用户选中的动画
-    const followTimeline = !v.paused && !v.ended && (isPlaying.value || !!chapterPlayTarget.value);
-    if (ci >= 0 && followTimeline) {
-      const ch = timelineChapters.value[ci];
+    if (ch && followTimeline) {
       if (selectedNodeId.value !== ch.id || selectedChapterId.value !== ch.id) {
         selectedNodeId.value = ch.id;
         selectedChapterId.value = ch.id;
         videoOnlyMode.value = false;
         syncChapterMetaForm(ch);
+        const elapsed = getChapterAnimElapsed(ch, t);
+        const liveClip = ch.clips?.length
+          ? findActiveClipAtElapsed(ch.clips, elapsed) ??
+            (elapsed <= 1e-4 ? ch.clips[0] : ch.clips[ch.clips.length - 1])
+          : null;
+        if (liveClip) activeAnimClipId.value = liveClip.id;
+      } else if (ch.clips?.length) {
+        const elapsed = getChapterAnimElapsed(ch, t);
+        const liveClip =
+          findActiveClipAtElapsed(ch.clips, elapsed) ??
+          (elapsed <= 1e-4 ? ch.clips[0] : ch.clips[ch.clips.length - 1]);
+        if (liveClip && activeAnimClipId.value !== liveClip.id) {
+          activeAnimClipId.value = liveClip.id;
+        }
       }
-    }
-
-    if (v.paused || ci < 0) return;
-
-    const ch = timelineChapters.value[ci];
-    if (editPlaybackCameraChapterId !== ch.id) {
-      editPlaybackCameraChapterId = ch.id;
-      applyChapterCameraForNav(ch, "playback");
+      if (editPlaybackCameraChapterId !== ch.id) {
+        editPlaybackCameraChapterId = ch.id;
+      }
     }
   }
 
-  function applyChapterCameraForNav(chapter: Chapter, mode?: ChapterCameraSwitchMode) {
+  function applyChapterCameraForNav(
+    chapter: Chapter,
+    mode?: ChapterCameraSwitchMode,
+    elapsedSec?: number
+  ) {
+    const chapterId = chapter.id;
+
+    if (mode === "pauseSwitch") {
+      const elapsed = Math.max(
+        0,
+        chapterLastFrameTime(chapter) - (Number(chapter.startTime) || 0)
+      );
+      const pose = resolveCameraPoseAtElapsed(chapter, elapsed);
+      pauseSwitchCameraActive = true;
+      playSwitchCameraActive = false;
+      afterCameraChapterId = chapterId;
+      afterCameraCallback = () => {
+        pauseSwitchCameraActive = false;
+        syncCameraFormFromStored(chapter);
+        chapterNavLock.value = false;
+      };
+      animCam(
+        pose.position,
+        pose.target,
+        pose.fov,
+        getChapterCameraSwitchDuration(chapter, "pauseSwitch"),
+        true
+      );
+      return;
+    }
+
     const safeFrame = shouldUsePresentationSafeFitCamera()
       ? computePresentationSafeFitFrame(chapter)
       : null;
     const frame = safeFrame ?? getStoredChapterCameraFrame(chapter);
     const fov = safeFrame?.fov ?? chapter.camera.fov;
-    const chapterId = chapter.id;
 
     if (mode === "edit") {
       snapCam(frame.position, frame.target, fov);
@@ -6914,13 +8418,34 @@ export function useMovieEditor() {
       return;
     }
 
+    if (mode === "playback") {
+      const elapsed = Math.max(0, typeof elapsedSec === "number" ? elapsedSec : 0);
+      // 播放切章不要先飞向章节存盘镜头再交给片段运镜——那就是「先跳到某点再回落」。
+      playSwitchCameraActive = false;
+      pauseSwitchCameraActive = false;
+      playSwitchLandingElapsed = elapsed;
+      afterCameraChapterId = null;
+      afterCameraCallback = null;
+      capturePlaybackCameraOrigin();
+      lastClipCameraId = null;
+      applyClipCameraAtElapsed(chapter, elapsed);
+      syncCameraFormFromStored(chapter);
+      chapterNavLock.value = false;
+      return;
+    }
+
     afterCameraChapterId = chapterId;
+    playSwitchCameraActive = false;
+    playSwitchLandingElapsed = 0;
     afterCameraCallback = () => {
+      playSwitchCameraActive = false;
+      playSwitchLandingElapsed = 0;
+      capturePlaybackCameraOrigin();
+      lastClipCameraId = null;
       syncCameraFormFromStored(chapter);
       chapterNavLock.value = false;
     };
-    const dur = getChapterCameraSwitchDuration(chapter, mode);
-    animCam(frame.position, frame.target, fov, dur, true);
+    animCam(frame.position, frame.target, fov, getChapterCameraSwitchDuration(chapter, mode), true);
   }
 
   function transitionChapterCamera(ch: Chapter, after?: () => void, switchMode: ChapterCameraSwitchMode = "auto") {
@@ -6932,20 +8457,25 @@ export function useMovieEditor() {
   }
 
   function refreshChapterOutlines(ch: Chapter) {
+    const mutedOwners = collectClipFxMutedOwners(ch);
     models.value.forEach(m => {
       const root = meshes.get(m.id);
       const cfg = chapterModelCfg(ch, m.id);
       if (!root || !cfg) return;
-      applyModelVisualOnly(m, root, cfg, false);
+      if (!mutedOwners.has(`root:${m.id}`)) {
+        applyModelVisualOnly(m, root, cfg, false);
+      }
       if (cfg.nodeConfigs) {
         const seenDisplayIds = new Set<string>();
-        const tree = getModelHierarchy(m.id);
         for (const [nodeId, nodeCfg] of Object.entries(cfg.nodeConfigs)) {
-          const displayId = resolveDisplayNodeId(tree, nodeId);
+          const displayId = resolveDisplayNodeIdCached(m.id, nodeId);
           if (seenDisplayIds.has(displayId)) continue;
           seenDisplayIds.add(displayId);
+          if (mutedOwners.has(displayId) || mutedOwners.has(nodeId)) continue;
           const merged = { ...defaultModelCfg(), ...nodeCfg } as ModelConfig;
           for (const obj of collectObjectsForNodeId(root, displayId)) {
+            const owner = (obj.userData?.nodeId as string) || `root:${m.id}`;
+            if (mutedOwners.has(owner)) continue;
             applyModelVisualOnly(m, obj, merged, false);
           }
         }
@@ -6953,6 +8483,211 @@ export function useMovieEditor() {
     });
     invalidatePickMeshCache();
     syncTransformVisualOverlays();
+    // 清掉不属于本章的旧叠加层 + 补齐本章外观（applyChapterModelState 走 skipOutlineRebuild 时靠这里兜底）
+    const playbackHot = !!(
+      chapterPlayTarget.value ||
+      (videoEl.value && !videoEl.value.paused) ||
+      (_chAnimLock && !chAnimWallclock)
+    );
+    applyChapterNodeAppearance(ch, { playback: playbackHot, forceClearStale: true });
+  }
+
+  function maybeRefreshChapterOutlines(ch: Chapter, opts?: { deferWhenBusy?: boolean }) {
+    if (!chapterNeedsOutlineRebuild(ch)) return;
+    const deferWhenBusy = !!opts?.deferWhenBusy;
+    const playbackHot = !!(
+      chapterPlayTarget.value ||
+      (videoEl.value && !videoEl.value.paused) ||
+      (_chAnimLock && !chAnimWallclock)
+    );
+    if (deferWhenBusy && playbackHot) {
+      scheduleChapterOutlineIdleRefresh(ch, chapterNavGeneration);
+      return;
+    }
+    refreshChapterOutlines(ch);
+  }
+
+  /** 本章「外观叠加层」配置签名（描边/线框/高亮 + 颜色），用于避免同章重复重建 */
+  function chapterFxSignature(ch: Chapter): string {
+    let s = ch.id;
+    const cfgs = ch.modelConfigs || {};
+    for (const mid of Object.keys(cfgs).sort()) {
+      const cfg = cfgs[mid] as ModelConfig | undefined;
+      if (!cfg) continue;
+      if (cfg.outline || cfg.wireframe || cfg.highlight) {
+        s += `|R:${mid}:${cfg.outline ? 1 : 0}${cfg.wireframe ? 1 : 0}${cfg.highlight ? 1 : 0}:${
+          cfg.outlineColor || ""
+        }:${cfg.wireframeColor || ""}:${cfg.modelHighlightColor || ""}`;
+      }
+      const nc = cfg.nodeConfigs;
+      if (!nc) continue;
+      for (const k of Object.keys(nc).sort()) {
+        const c = nc[k] as ModelConfig | undefined;
+        if (!c) continue;
+        if (c.outline || c.wireframe || c.highlight) {
+          s += `|${k}:${c.outline ? 1 : 0}${c.wireframe ? 1 : 0}${c.highlight ? 1 : 0}:${
+            c.outlineColor || ""
+          }:${c.wireframeColor || ""}:${c.modelHighlightColor || ""}`;
+        }
+      }
+    }
+    return s;
+  }
+
+  /** 当前时刻片段未勾轮廓/线框/高亮的目标：章节 nodeConfigs 不得再把效果打开 */
+  function collectClipFxMutedOwners(ch: Chapter, elapsedSec?: number): Set<string> {
+    const muted = new Set<string>();
+    const clips = ch.clips;
+    if (!clips?.length) return muted;
+    const active =
+      typeof elapsedSec === "number"
+        ? findActiveClipAtElapsed(clips, elapsedSec) ??
+          (elapsedSec <= 1e-4 ? clips[0] : clips[clips.length - 1])
+        : (activeAnimClipId.value ? clips.find(c => c.id === activeAnimClipId.value) : null) ?? clips[0];
+    const enabled = new Set<string>();
+    const addOwner = (modelId: string, rawNodeId: string | null | undefined, into: Set<string>) => {
+      const nodeId = resolveClipTargetNodeId(modelId, rawNodeId ?? null);
+      into.add(nodeId || `root:${modelId}`);
+      if (nodeId) into.add(resolveDisplayNodeIdCached(modelId, nodeId));
+    };
+    if (active?.targets?.length) {
+      for (const target of active.targets) {
+        if (!target?.modelId) continue;
+        const vis = serializeClipVisual(target.clipVisual);
+        if (vis.outline || vis.wireframe || vis.highlight) addOwner(target.modelId, target.nodeId, enabled);
+      }
+    }
+    for (const clip of clips) {
+      for (const target of clip.targets || []) {
+        if (!target?.modelId) continue;
+        const nodeId = resolveClipTargetNodeId(target.modelId, target.nodeId ?? null);
+        const owner = nodeId || `root:${target.modelId}`;
+        const display = nodeId ? resolveDisplayNodeIdCached(target.modelId, nodeId) : owner;
+        if (enabled.has(owner) || enabled.has(display)) continue;
+        muted.add(owner);
+        muted.add(display);
+      }
+    }
+    return muted;
+  }
+
+  /**
+   * 切章/跳转时必须严格套用「本章 nodeConfigs 的外观」（描边/线框/高亮），并清掉上一章残留。
+   * 当前片段 clipVisual 未勾的轮廓/线框/高亮优先：不得被章节配置重新打开。
+   *
+   * playback 模式（播放/展示热路径）：
+   *  - 只清「上一章 nodeConfigs 已声明、且本章不需要」的 owner，避免把 clips 片段外观扫掉；
+   *  - 只套外观、绝不改 visible（片段显隐由 clips 决定，避免抢锁导致「一会儿有一会儿没」）。
+   */
+  function applyChapterNodeAppearance(
+    ch: Chapter,
+    opts?: { playback?: boolean; forceClearStale?: boolean; elapsed?: number }
+  ) {
+    const sig = chapterFxSignature(ch);
+    if (sig === chapterFxAppliedSignature && !opts?.forceClearStale) {
+      qaFxApplyLog.push({ at: Date.now(), chapterId: ch.id, chapterName: ch.name, skipped: "same-sig" });
+      if (qaFxApplyLog.length > 300) qaFxApplyLog.shift();
+      return;
+    }
+    chapterFxAppliedSignature = sig;
+    const playback = !!opts?.playback;
+    if (playback && (ch.clips?.length ?? 0) > 0) {
+      // 播放中片段外观是唯一真相：禁止再用章节 nodeConfigs 打开描边/线框/高亮，
+      // 也禁止 forceClearStale 把刚套上的 clip 叠加层拆掉。
+      chapterFxAppliedSignature = sig;
+      qaFxApplyLog.push({
+        at: Date.now(),
+        chapterId: ch.id,
+        chapterName: ch.name,
+        playback,
+        skipped: "clips-own-visuals"
+      });
+      if (qaFxApplyLog.length > 300) qaFxApplyLog.shift();
+      return;
+    }
+    const forceClearStale = !!opts?.forceClearStale;
+    if (!playback) {
+      playbackFxOwnersByModel.clear();
+    }
+    const mutedOwners = collectClipFxMutedOwners(ch, opts?.elapsed);
+    const diag: Array<Record<string, unknown>> = [];
+    const def = defaultModelCfg();
+    for (const m of models.value) {
+      const root = meshes.get(m.id);
+      if (!root) continue;
+      const raw = ch.modelConfigs?.[m.id] as ModelConfig | undefined;
+      const hasRootEdits = chapterRootModelHasEdits(ch, m.id);
+      const wanted = new Map<string, { objs: THREE.Object3D[]; cfg: ModelConfig }>();
+      const want = (key: string, obj: THREE.Object3D, cfg: ModelConfig) => {
+        if (mutedOwners.has(key)) return;
+        const cur = wanted.get(key);
+        if (cur) cur.objs.push(obj);
+        else wanted.set(key, { objs: [obj], cfg });
+      };
+
+      if (raw && hasRootEdits) {
+        const rootCfg = getModelConfig(raw);
+        if (rootCfg.outline || rootCfg.wireframe || rootCfg.highlight) {
+          want(`root:${m.id}`, root, rootCfg);
+        }
+      }
+      if (raw?.nodeConfigs) {
+        const seen = new Set<string>();
+        for (const [nodeId, nodeCfg] of Object.entries(raw.nodeConfigs)) {
+          const displayId = resolveDisplayNodeIdCached(m.id, nodeId);
+          if (seen.has(displayId)) continue;
+          seen.add(displayId);
+          const merged = { ...def, ...nodeCfg } as ModelConfig;
+          if (!modelHasEditsForConfig(merged, def, m, displayId)) continue;
+          if (!merged.outline && !merged.wireframe && !merged.highlight) continue;
+          for (const obj of collectObjectsForNodeId(root, displayId)) {
+            want((obj.userData?.nodeId as string) || `root:${m.id}`, obj, merged);
+          }
+        }
+      }
+
+      // 清掉不属于本章期望的旧叠加层（上一章残留 / 本章已关掉的描边）
+      const present = new Set<string>();
+      traverseObject3DSafely(root, o => {
+        const co = o.userData?.configOutlineOwner as string | undefined;
+        const wo = o.userData?.wireframeOwner as string | undefined;
+        const ho = o.userData?.bodyHighlightOwner as string | undefined;
+        if (co) present.add(co);
+        if (wo) present.add(wo);
+        if (ho) present.add(ho);
+      });
+      const stale = new Set<string>();
+      const playbackPrevOwners = playback ? playbackFxOwnersByModel.get(m.id) : null;
+      present.forEach(k => {
+        if (wanted.has(k)) return;
+        // 播放热路径：仅清理上一章声明过的 owner，避免误伤 clips 外观且不做全章节扫描。
+        // 交互切章（forceClearStale）必须清掉上一章残留，否则播放中会把上一章描边/线框带到本章。
+        if (playback && !forceClearStale && !(playbackPrevOwners?.has(k) ?? false)) return;
+        stale.add(k);
+      });
+      if (stale.size) removeVisualOverlaysForOwners(root, stale);
+      if (playback) {
+        playbackFxOwnersByModel.set(m.id, new Set(wanted.keys()));
+      }
+      diag.push({
+        modelId: m.id,
+        wanted: [...wanted.keys()],
+        present: [...present],
+        stale: [...stale],
+        declared: null
+      });
+      wanted.forEach(({ objs, cfg }) => {
+        for (const obj of objs) {
+          if (playback) rebuildOutlineForObject(m, obj, cfg, { touchVisibility: false });
+          else applyModelVisualOnly(m, obj, cfg, false);
+        }
+      });
+    }
+    qaFxApplyLog.push({ at: Date.now(), chapterId: ch.id, chapterName: ch.name, playback, diag });
+    if (qaFxApplyLog.length > 300) qaFxApplyLog.shift();
+    syncModelConfigOutlinePass();
+    syncVisualOverlayTransforms();
+    invalidatePickMeshCache();
   }
 
   /** 空章节补一个轻量默认片段（禁止走 modelConfigs migrate，避免首点卡死） */
@@ -6979,6 +8714,22 @@ export function useMovieEditor() {
     return Math.max(start, end - CHAPTER_END_EPS - 0.001);
   }
 
+  /** 用户是否处于暂停切章：暂停时所有入口都必须落到目标动画最后完成帧 */
+  function isUserPlaybackPaused() {
+    if (viewOnly.value || isPreviewMode.value) {
+      return presentationPlaybackSession.intent !== "play";
+    }
+    // Test.md：暂停只认用户点暂停，禁止用 seek 造成的 isPlaying/video.paused 误判（用例 23）
+    return editorUserWantsPaused;
+  }
+
+  function resolveChapterAtTimelineTime(time: number): Chapter | null {
+    if (viewOnly.value || isPreviewMode.value) {
+      return getStrictPresentationChapterAtTime(time) ?? getPlaybackChapterAtTime(time);
+    }
+    return chapterAtTime(time) ?? getPlaybackChapterAtTime(time);
+  }
+
   function applyChapter(ch: Chapter) {
     videoOnlyMode.value = false;
     requestViewportRender();
@@ -6987,11 +8738,7 @@ export function useMovieEditor() {
     if (!resolved) return;
 
     const chapter = resolved.chapter;
-    const video = videoEl.value;
-    const keepPlaying = !!(
-      isPlaying.value ||
-      (video && !video.paused && !video.ended)
-    );
+    const keepPlaying = !isUserPlaybackPaused();
     const prevId = selectedChapterId.value;
     const prevChapter =
       prevId && prevId !== chapter.id
@@ -7000,12 +8747,10 @@ export function useMovieEditor() {
     const persistPrev =
       !!(prevChapter?.clips?.length && animDirty.value && !viewOnly.value && !isPreviewMode.value);
 
-    if (prevId && prevId !== chapter.id && !viewOnly.value && !isPreviewMode.value) {
-      selectionEditDrafts.clear();
-      clearLiveAnimEditorState();
-      activeAnimClipId.value = null;
-      setClipTargetSelection([]);
-      clipDraftTargetKey.value = null;
+    if (!viewOnly.value && !isPreviewMode.value) {
+      // 播放/暂停切章都先钉住 clip id，禁止首帧拆掉片段编辑器（会堵 0.6–1s）
+      const clips = chapter.clips || [];
+      if (clips.length) activeAnimClipId.value = clips[0].id;
     }
 
     cutPlaybackToTime(
@@ -7019,13 +8764,10 @@ export function useMovieEditor() {
       if (clips.length && !clips.some(c => c.id === activeAnimClipId.value)) {
         activeAnimClipId.value = clips[0].id;
       }
-      requestAnimationFrame(() => {
-        if (selectedChapterId.value !== chapter.id) return;
-        ensureDefaultEmptyClip(chapter);
-        syncChapterMetaForm(chapter);
-        syncCameraFormFromStored(chapter);
-      });
-      if (persistPrev && prevChapter) {
+      // 播放中切章只切画面。暂停切章禁止跟手刷表单/空 clip：
+      // 右侧片段编辑器 seal + 表单 revision 会堵 0.6–0.9s，列表高亮和末帧要等这一帧才上屏。
+      // 章节表单已 watch selectedChapterId 自行同步，这里不再 schedule。
+      if (!keepPlaying && persistPrev && prevChapter) {
         const persistChapter = prevChapter;
         const persistIdle = () => {
           if (selectedChapterId.value === persistChapter.id) return;
@@ -7114,7 +8856,7 @@ export function useMovieEditor() {
     meshes.set(m.id, root);
     enqueueChapterCachePrefetch();
     prepareGltfMaterials(root, renderer);
-    if (renderer) applyMeshTextureQuality(root, renderer);
+    if (renderer) applyMeshTextureQuality(root, renderer, { mobile: isMobilePresentationView() });
     invalidateSceneModelCenterCache();
     applyModelEnvReflectionIntensity(root);
     updateAoSceneCoverage();
@@ -7142,6 +8884,7 @@ export function useMovieEditor() {
     if (isFirstModel) {
       snapSceneLightsToModelDefaults();
     }
+    if (plus360LookActive.value) layoutPlus360LookFromScene();
   }
 
   function registerModelHierarchy(modelId: string, root: THREE.Object3D, modelDisplayName?: string) {
@@ -7149,13 +8892,15 @@ export function useMovieEditor() {
     const tree = buildModelHierarchy(root, modelId, name);
     buildNodeObjectIndex(root);
     hierarchyDisplayIdMaps.delete(modelId);
+    hierarchyMergedOwnerMaps.delete(modelId);
+    hierarchyNodeMaps.delete(modelId);
     if (tree.length > 0) {
       modelHierarchies[modelId] = tree;
     } else {
       delete modelHierarchies[modelId];
     }
     if (selModelId.value === modelId && selModelNodeId.value) {
-      const stillInTree = findHierarchyNode(tree, selModelNodeId.value);
+      const stillInTree = findHierarchyNodeCached(modelId, selModelNodeId.value);
       if (!stillInTree) selModelNodeId.value = null;
     }
     hierarchyRevision.value++;
@@ -7165,6 +8910,8 @@ export function useMovieEditor() {
     if (modelHierarchies[modelId]) {
       delete modelHierarchies[modelId];
       hierarchyDisplayIdMaps.delete(modelId);
+      hierarchyMergedOwnerMaps.delete(modelId);
+      hierarchyNodeMaps.delete(modelId);
       hierarchyRevision.value++;
     }
   }
@@ -7185,6 +8932,56 @@ export function useMovieEditor() {
     walk(modelHierarchies[modelId] ?? []);
     hierarchyDisplayIdMaps.set(modelId, map);
     return map;
+  }
+
+  /**
+   * merged 子 id → 归属显示节点 id 的 O(1) 反查表。
+   * `isModelNodeSelected` 每渲染一行模型树都会调一次；旧写法走 findHierarchyNode
+   * 全树递归，228 节点树 × 每帧多行 → 编辑态连点切章时攒出 120–200ms longtask。
+   */
+  const hierarchyMergedOwnerMaps = new Map<string, Map<string, string>>();
+  function getHierarchyMergedOwnerMap(modelId: string): Map<string, string> {
+    let map = hierarchyMergedOwnerMaps.get(modelId);
+    if (map) return map;
+    map = new Map();
+    const walk = (nodes: ModelHierarchyNode[]) => {
+      for (const n of nodes) {
+        if (n.mergedNodeIds?.length) {
+          for (const mid of n.mergedNodeIds) map!.set(mid, n.id);
+        }
+        if (n.children?.length) walk(n.children);
+      }
+    };
+    walk(modelHierarchies[modelId] ?? []);
+    hierarchyMergedOwnerMaps.set(modelId, map);
+    return map;
+  }
+
+  /** 显示节点 id → 层级节点 的 O(1) 查表（配合 displayId 映射等价于 findHierarchyNode） */
+  const hierarchyNodeMaps = new Map<string, Map<string, ModelHierarchyNode>>();
+  function getHierarchyNodeMap(modelId: string): Map<string, ModelHierarchyNode> {
+    let map = hierarchyNodeMaps.get(modelId);
+    if (map) return map;
+    map = new Map();
+    const walk = (nodes: ModelHierarchyNode[]) => {
+      for (const n of nodes) {
+        map!.set(n.id, n);
+        if (n.children?.length) walk(n.children);
+      }
+    };
+    walk(modelHierarchies[modelId] ?? []);
+    hierarchyNodeMaps.set(modelId, map);
+    return map;
+  }
+
+  /**
+   * O(1) 版 findHierarchyNode：displayId 映射已含 mergedNodeIds 反查，
+   * 与 utils/three/modelHierarchy.ts 的递归实现语义完全一致。
+   */
+  function findHierarchyNodeCached(modelId: string, nodeId: string): ModelHierarchyNode | null {
+    if (!modelId || !nodeId) return null;
+    const ownerId = getHierarchyDisplayIdMap(modelId).get(nodeId) ?? nodeId;
+    return getHierarchyNodeMap(modelId).get(ownerId) ?? null;
   }
 
   function getModelHierarchy(modelId: string): ModelHierarchyNode[] {
@@ -7232,6 +9029,17 @@ export function useMovieEditor() {
     return clipTargetKey(modelId, displayId);
   }
 
+  /**
+   * O(1) 版 resolveDisplayNodeId：直接用已缓存的 displayId 映射（含 mergedNodeIds 反查）。
+   * 原实现每次在完整层级树上做递归线性查找，被放在整树 traverse 内会退化成 O(N²)，
+   * 一次切章描边/显隐要 150–250ms。热路径一律走这里，禁止再调 resolveDisplayNodeId(getModelHierarchy(...))。
+   */
+  function resolveDisplayNodeIdCached(modelId: string, nodeId: string | null | undefined): string {
+    if (!nodeId) return "";
+    const map = getHierarchyDisplayIdMap(modelId);
+    return map.get(nodeId) ?? nodeId;
+  }
+
   function ensureChapterModelConfig(ch: Chapter, modelId: string): ModelConfig {
     if (!ch.modelConfigs) ch.modelConfigs = {};
     if (!ch.modelConfigs[modelId]) {
@@ -7246,7 +9054,7 @@ export function useMovieEditor() {
     if (!model) return defaultCfg;
     const rootCfg = ensureChapterModelConfig(ch, model.id);
     if (!selModelNodeId.value) return rootCfg;
-    const displayNodeId = resolveDisplayNodeId(getModelHierarchy(model.id), selModelNodeId.value);
+    const displayNodeId = resolveDisplayNodeIdCached(model.id, selModelNodeId.value);
     if (!rootCfg.nodeConfigs) rootCfg.nodeConfigs = {};
     if (!rootCfg.nodeConfigs[displayNodeId]) {
       rootCfg.nodeConfigs[displayNodeId] = JSON.parse(JSON.stringify(createDefaultModelConfig()));
@@ -7279,7 +9087,7 @@ export function useMovieEditor() {
         nodeConfigs: rootCfg.nodeConfigs
       };
     }
-    const displayNodeId = resolveDisplayNodeId(getModelHierarchy(modelId), nodeId);
+    const displayNodeId = resolveDisplayNodeIdCached(modelId, nodeId);
     const nodeCfg = rootCfg?.nodeConfigs?.[displayNodeId] ?? rootCfg?.nodeConfigs?.[nodeId];
     if (!nodeCfg) return defaultCfg;
     return {
@@ -7292,7 +9100,7 @@ export function useMovieEditor() {
   function getWritableModelConfigForTarget(ch: Chapter, modelId: string, nodeId: string | null): ModelConfig {
     const rootCfg = ensureChapterModelConfig(ch, modelId);
     if (!nodeId) return rootCfg;
-    const displayNodeId = resolveDisplayNodeId(getModelHierarchy(modelId), nodeId);
+    const displayNodeId = resolveDisplayNodeIdCached(modelId, nodeId);
     if (!rootCfg.nodeConfigs) rootCfg.nodeConfigs = {};
     if (!rootCfg.nodeConfigs[displayNodeId]) {
       rootCfg.nodeConfigs[displayNodeId] = JSON.parse(JSON.stringify(createDefaultModelConfig()));
@@ -7304,7 +9112,7 @@ export function useMovieEditor() {
     if (!ch) return false;
     const model = models.value.find(m => m.id === modelId);
     if (!nodeId) return chapterRootModelHasEdits(ch, modelId);
-    const displayNodeId = resolveDisplayNodeId(getModelHierarchy(modelId), nodeId);
+    const displayNodeId = resolveDisplayNodeIdCached(modelId, nodeId);
     const rootCfg = ch.modelConfigs?.[modelId] as ModelConfig | undefined;
     const nodeCfg = rootCfg?.nodeConfigs?.[displayNodeId] ?? rootCfg?.nodeConfigs?.[nodeId];
     if (!nodeCfg) return false;
@@ -7329,7 +9137,7 @@ export function useMovieEditor() {
       return;
     }
 
-    const displayId = resolveDisplayNodeId(getModelHierarchy(modelId), nodeId);
+    const displayId = resolveDisplayNodeIdCached(modelId, nodeId);
     const nodeCfg = raw.nodeConfigs?.[displayId] ?? raw.nodeConfigs?.[nodeId];
     if (nodeCfg && !modelHasEditsForConfig(getModelConfig(nodeCfg as ModelConfig), def, model, displayId)) {
       delete raw.nodeConfigs[displayId];
@@ -7353,7 +9161,7 @@ export function useMovieEditor() {
     const chapter = ch ?? getActiveChapter();
     if (!model || !chapter) return false;
     if (!selModelNodeId.value) return chapterRootModelHasEdits(chapter, model.id);
-    const displayNodeId = resolveDisplayNodeId(getModelHierarchy(model.id), selModelNodeId.value);
+    const displayNodeId = resolveDisplayNodeIdCached(model.id, selModelNodeId.value);
     const rootCfg = chapter.modelConfigs?.[model.id] as ModelConfig | undefined;
     const nodeCfg = rootCfg?.nodeConfigs?.[displayNodeId] ?? rootCfg?.nodeConfigs?.[selModelNodeId.value];
     if (!nodeCfg) return false;
@@ -7570,9 +9378,8 @@ export function useMovieEditor() {
       const nodeConfigs = (rootCfg as ModelConfig).nodeConfigs;
       if (!nodeConfigs) continue;
       const seenDisplayIds = new Set<string>();
-      const tree = getModelHierarchy(cmid);
       for (const [nodeId, nodeCfg] of Object.entries(nodeConfigs)) {
-        const displayId = resolveDisplayNodeId(tree, nodeId);
+        const displayId = resolveDisplayNodeIdCached(cmid, nodeId);
         if (seenDisplayIds.has(displayId)) continue;
         seenDisplayIds.add(displayId);
         const nodeCfgTyped = getModelConfig((nodeConfigs[displayId] as ModelConfig) ?? (nodeCfg as ModelConfig));
@@ -7833,10 +9640,22 @@ export function useMovieEditor() {
       const modelId = (entry as any).modelId;
       if (!modelId) continue;
       const segs = (entry.cfg.animConfig?.segments || []) as any[];
+      // 片段窗必须按「上一段结束 + 本段待机」排布：start = prevEnd + pauseTime，end = start + animTime。
+      // 旧实现把没有落盘 start/end 的段一律放在 0 秒，直接吞掉了用户设置的「等待 N 秒」，
+      // 导致播放时动画比作者时间轴提前（等待期不动、该动时也早动完），看起来就是「卡住然后跳一段」。
+      let cursor = 0;
       const pbWindows = segs.map((as: any) => {
-        const start = typeof as.start === "number" ? as.start : 0;
-        const animDur = Math.max(0, as.animTime ?? 0);
-        const end = typeof as.end === "number" ? as.end : start + animDur;
+        const pause = Math.max(0, Number(as.pauseTime) || 0);
+        const animDur = Math.max(0, Number(as.animTime ?? 0) || 0);
+        const start =
+          typeof as.start === "number" && Number.isFinite(as.start)
+            ? roundAnimNum(as.start)
+            : roundAnimNum(cursor + pause);
+        const end =
+          typeof as.end === "number" && Number.isFinite(as.end)
+            ? roundAnimNum(Math.max(start, as.end))
+            : roundAnimNum(start + animDur);
+        cursor = Math.max(cursor, end);
         return markRaw({ as, start, end, animDur });
       });
       if (pbWindows.length) {
@@ -7926,29 +9745,34 @@ export function useMovieEditor() {
         window.setTimeout(() => pumpChapterCachePrefetch(), 250);
         return;
       }
-      while (chapterCachePrefetchQueue.length && playbackCacheByChapterId.has(chapterCachePrefetchQueue[0])) {
-        chapterCachePrefetchQueue.shift();
-      }
-      const id = chapterCachePrefetchQueue.shift();
-      if (!id) return;
-      const ch = chapters.value.find(c => c.id === id);
-      if (ch && !playbackCacheByChapterId.has(id)) {
-        const displayedId = chAnimChapterId || selectedChapterId.value;
-        ensurePlaybackCache(ch);
-        if (displayedId && playbackCacheByChapterId.has(displayedId)) {
-          chapterPlaybackCache = playbackCacheByChapterId.get(displayedId)!;
-          chapterAnimTargetsCache = {
-            chapterId: displayedId,
-            targets: chapterPlaybackCache.targets as any
-          };
+      const batch = isPresentationMode() ? 2 : 1;
+      for (let n = 0; n < batch; n++) {
+        while (chapterCachePrefetchQueue.length && playbackCacheByChapterId.has(chapterCachePrefetchQueue[0])) {
+          chapterCachePrefetchQueue.shift();
         }
-        if (
-          (chAnimChapterId === id || selectedChapterId.value === id) &&
-          playbackCacheByChapterId.has(id)
-        ) {
-          const elapsed = Math.max(0, (Number(currentTime.value) || 0) - (Number(ch.startTime) || 0));
-          applyChapterWallclockFrame(ch, elapsed);
-          renderViewportFrame();
+        const id = chapterCachePrefetchQueue.shift();
+        if (!id) break;
+        const ch = chapters.value.find(c => c.id === id);
+        if (ch && !playbackCacheByChapterId.has(id)) {
+          const displayedId = chAnimChapterId || selectedChapterId.value;
+          ensurePlaybackCache(ch);
+          if (displayedId && playbackCacheByChapterId.has(displayedId)) {
+            chapterPlaybackCache = playbackCacheByChapterId.get(displayedId)!;
+            chapterAnimTargetsCache = {
+              chapterId: displayedId,
+              targets: chapterPlaybackCache.targets as any
+            };
+          }
+          if (
+            (chAnimChapterId === id || selectedChapterId.value === id) &&
+            playbackCacheByChapterId.has(id)
+          ) {
+            const elapsed = Math.max(0, (Number(currentTime.value) || 0) - (Number(ch.startTime) || 0));
+            applyChapterWallclockFrame(ch, elapsed, {
+              skipCamera: isUserChapterCameraSwitchActive()
+            });
+            renderViewportFrame();
+          }
         }
       }
       if (chapterCachePrefetchQueue.length) pumpChapterCachePrefetch();
@@ -8184,8 +10008,10 @@ export function useMovieEditor() {
     const first = pbWindows[0];
     const last = pbWindows[pbWindows.length - 1];
     const firstStart = first.clipStart ?? first.start;
+    const lastEnd = last.clipEnd ?? last.end;
     if (elapsed < firstStart) return first;
-    return last;
+    if (elapsed > lastEnd && elapsed <= lastEnd + 0.08) return last;
+    return null;
   }
 
   /**
@@ -8359,8 +10185,7 @@ export function useMovieEditor() {
         }
         bucket.owners.add(ownerKey);
         if (job.vis.visible === false) bucket.hideSet.add(job.obj);
-      }
-      if (
+      }      if (
         job.vis.visible !== false &&
         (job.vis.outline || job.vis.wireframe || job.vis.highlight) &&
         root
@@ -8382,6 +10207,13 @@ export function useMovieEditor() {
       }
     }
 
+    qaFlow("playback-visual", {
+      chapterId: lastPlaybackVisChapterId,
+      pending: pending.length,
+      hide: [...byRoot.values()].reduce((n, b) => n + b.hideSet.size, 0),
+      show: pending.filter(j => j.vis.visible !== false).length,
+      owners: [...new Set(pending.map(j => (j.obj.userData?.nodeId as string) || `root:${j.modelId}`))]
+    });
     for (const [root, bucket] of byRoot) {
       removeVisualOverlaysForOwners(root, bucket.owners, bucket.hideSet.size ? bucket.hideSet : null);
     }
@@ -8422,6 +10254,7 @@ export function useMovieEditor() {
 
   /** 切片段：应用本片段外观（含线框/高亮/描边）；同签名则跳过，避免每帧重建 */
   function applyPlaybackVisibilityFast(ch: Chapter, elapsedSec: number, force = false) {
+    lastPlaybackVisChapterId = ch.id;
     const cacheTargets = (chapterPlaybackCache?.chapterId === ch.id
       ? chapterPlaybackCache.targets
       : getChapterAnimTargetsCached(ch)) as Array<{
@@ -8438,6 +10271,13 @@ export function useMovieEditor() {
       jobMap.set(obj, { obj, vis, sig, modelId });
     };
 
+    const activeClip =
+      ch.clips?.length
+        ? findActiveClipAtElapsed(ch.clips, elapsedSec) ??
+          (elapsedSec <= 1e-4 ? ch.clips[0] : null)
+        : null;
+    const activeClipId = activeClip?.id ?? null;
+
     for (const entry of cacheTargets) {
       const modelId = entry.modelId;
       objsByKey.set(normalizeClipNodeKey(modelId, entry.nodeId ?? null), {
@@ -8447,12 +10287,19 @@ export function useMovieEditor() {
       const hit = entry.pbWindows?.length
         ? resolvePlaybackPoseWindow(entry.pbWindows, elapsedSec)
         : null;
-      const vis = hit?.as
-        ? serializeClipVisual(hit.as.clipVisual)
-        : createDefaultClipVisual();
-      const sigId = hit?.as
+      const inActiveClip = !!(
+        activeClipId &&
+        hit?.clipId &&
+        hit.clipId === activeClipId
+      );
+      const vis = playbackClipAuthoredVisual(
+        inActiveClip ? hit?.as?.clipVisual : null,
+        inActiveClip,
+        readModelConfigForTarget(ch, modelId, entry.nodeId ?? null)
+      );
+      const sigId = inActiveClip && hit?.as
         ? String(hit.as.id || hit.clipId || "seg")
-        : `chapter-default:${modelId}:${entry.nodeId ?? ""}`;
+        : `playback-base:${modelId}:${entry.nodeId ?? ""}`;
       const sig = clipVisualSig(sigId, vis);
       for (const obj of entry.objs) addJob(obj, vis, sig, modelId);
     }
@@ -8473,7 +10320,11 @@ export function useMovieEditor() {
             objs = nodeId ? collectObjectsForNodeId(root, nodeId) : [root];
           }
           if (!objs.length) continue;
-          const vis = serializeClipVisual(target.clipVisual);
+          const vis = playbackClipAuthoredVisual(
+            target.clipVisual,
+            true,
+            readModelConfigForTarget(ch, target.modelId, nodeId ?? null)
+          );
           const sig = clipVisualSig(`${clip.id}:${key}`, vis);
           for (const obj of objs) addJob(obj, vis, sig, target.modelId);
         }
@@ -8538,7 +10389,7 @@ export function useMovieEditor() {
           applyClipVisualToObjects(
             model,
             objs,
-            serializeClipVisual(hit.as.clipVisual),
+            effectiveClipVisual(hit.as.clipVisual, cfg),
             String(hit.as.id || hit.clipId || "seg"),
             skipOutline
           );
@@ -8546,7 +10397,7 @@ export function useMovieEditor() {
           applyClipVisualToObjects(
             model,
             objs,
-            createDefaultClipVisual(),
+            clipVisualFromModelConfig(cfg),
             `chapter-default:${modelId}`,
             skipOutline
           );
@@ -8556,12 +10407,18 @@ export function useMovieEditor() {
       const rawSegs = (segs?.length ? segs : cfg.animConfig?.segments) || [];
       const resolved = resolveClipVisualAtElapsed(rawSegs, elapsedSec);
       if (resolved) {
-        applyClipVisualToObjects(model, objs, resolved.visual, resolved.sigId, skipOutline);
+        applyClipVisualToObjects(
+          model,
+          objs,
+          effectiveClipVisual(resolved.visual, cfg),
+          resolved.sigId,
+          skipOutline
+        );
       } else if (rawSegs.length) {
         applyClipVisualToObjects(
           model,
           objs,
-          createDefaultClipVisual(),
+          clipVisualFromModelConfig(cfg),
           `chapter:${modelId || ""}`,
           skipOutline
         );
@@ -8582,7 +10439,12 @@ export function useMovieEditor() {
   }
 
   /** 墙钟预览帧：轻量位姿采样 + 切段显隐 + 运镜 */
-  function applyChapterWallclockFrame(ch: Chapter, elapsedSec: number) {
+  function applyChapterWallclockFrame(
+    ch: Chapter,
+    elapsedSec: number,
+    options?: { skipCamera?: boolean }
+  ) {
+    const skipCamera = !!(options?.skipCamera || isUserChapterCameraSwitchActive());
     if (chapterPlaybackCache?.chapterId !== ch.id) {
       adoptPlaybackCache(ch);
     }
@@ -8636,18 +10498,15 @@ export function useMovieEditor() {
         applyPlaybackVisibilityFast(ch, sampleElapsed, true);
         wallclockVisualClipId = activeClip?.id ?? "__none__";
       }
-      applyClipCameraAtElapsed(ch, sampleElapsed);
+      if (!skipCamera) {
+        applyClipCameraAtElapsed(ch, sampleElapsed);
+      }
       return;
     }
-    snapChapterCameraInstant(ch, sampleElapsed);
+    if (!skipCamera) {
+      snapChapterCameraInstant(ch, sampleElapsed);
+    }
   }
-
-  let lastClipCameraId: string | null = null;
-  let clipPlayCameraOrigin: {
-    position: [number, number, number];
-    target: [number, number, number];
-    fov: number;
-  } | null = null;
 
   function lerpNum(a: number, b: number, t: number) {
     return a + (b - a) * t;
@@ -8703,38 +10562,73 @@ export function useMovieEditor() {
     return null;
   }
 
+  function clipCameraTransitionProgress(
+    clip: { start?: number; end?: number; camera?: { transitionSec?: number } | null },
+    elapsedSec: number
+  ) {
+    const to = clip.camera;
+    const start = clip.start ?? 0;
+    const clipDur = Math.max(0, (clip.end ?? start) - start);
+    const hasAuthoredTransition =
+      !!to && typeof to.transitionSec === "number" && Number.isFinite(to.transitionSec);
+    const authoredTrans = hasAuthoredTransition ? Math.max(0, to!.transitionSec!) : 0;
+    const transDur = hasAuthoredTransition
+      ? Math.min(authoredTrans, Math.max(clipDur, 0))
+      : Math.min(Math.max(clipDur, 0), Math.max(CHAPTER_CAMERA_TRANSITION_SEC, CHAPTER_CAMERA_SWITCH_MIN_SEC));
+    const u = transDur <= 1e-8 ? 1 : Math.max(0, Math.min(1, (elapsedSec - start) / transDur));
+    return { transDur, u };
+  }
+
+  function resolveCameraPoseAtElapsed(
+    ch: Chapter,
+    elapsedSec: number
+  ): {
+    position: [number, number, number];
+    target: [number, number, number];
+    fov: number;
+  } {
+    const clips = ch.clips;
+    if (clips?.length) {
+      const clip = findActiveClipAtElapsed(clips, elapsedSec);
+      if (clip?.camera) {
+        const to = clip.camera;
+        const from = clipPlayCameraOrigin ?? {
+          position: to.position,
+          target: to.target,
+          fov: to.fov
+        };
+        const { u } = clipCameraTransitionProgress(clip, elapsedSec);
+        return sampleClipCameraPose(from, to, u);
+      }
+    }
+    const frame = getStoredChapterCameraFrame(ch);
+    return {
+      position: frame.position,
+      target: frame.target,
+      fov: ch.camera?.fov ?? camera?.fov ?? 50
+    };
+  }
+
   function applyClipCameraAtElapsed(ch: Chapter, elapsedSec: number) {
+    if (pauseSwitchCameraActive || playSwitchCameraActive || camTrans) return;
     const clips = ch.clips;
     if (!clips?.length || !camera || !controls) return;
     // 用户已手动旋转/拖拽视口：保留其视角，不要每帧抢镜头
     if (playbackCameraUserOverride || viewportInteracting) return;
     const clip = findActiveClipAtElapsed(clips, elapsedSec);
     if (!clip?.camera) return;
-    const idx = clips.findIndex(c => c.id === clip.id);
     const to = clip.camera;
-    let from = clipPlayCameraOrigin;
-    for (let i = idx - 1; i >= 0; i--) {
-      if (clips[i]?.camera) {
-        from = {
-          position: clips[i].camera!.position,
-          target: clips[i].camera!.target,
-          fov: clips[i].camera!.fov
-        };
-        break;
-      }
+    if (lastClipCameraId !== clip.id) {
+      const nearStart = elapsedSec - (clip.start ?? 0) <= 0.12;
+      if (nearStart || !clipPlayCameraOrigin) capturePlaybackCameraOrigin();
+      lastClipCameraId = clip.id;
     }
-    if (!from) from = { position: to.position, target: to.target, fov: to.fov };
-
-    const start = clip.start ?? 0;
-    const clipDur = Math.max(0, (clip.end ?? start) - start);
-    const hasAuthoredTransition =
-      typeof to.transitionSec === "number" && Number.isFinite(to.transitionSec);
-    const authoredTrans = hasAuthoredTransition ? Math.max(0, to.transitionSec!) : 0;
-    // 运镜限制在本片段窗内，避免过渡长于窗长时还没到点就切下一段
-    const transDur = hasAuthoredTransition
-      ? Math.min(authoredTrans, Math.max(clipDur, 0))
-      : Math.max(clipDur, 0.35);
-    const u = transDur <= 1e-8 ? 1 : Math.max(0, Math.min(1, (elapsedSec - start) / transDur));
+    const from = clipPlayCameraOrigin ?? {
+      position: to.position,
+      target: to.target,
+      fov: to.fov
+    };
+    const { u } = clipCameraTransitionProgress(clip, elapsedSec);
     const pose = sampleClipCameraPose(from, to, u);
 
     // 跟片段时钟采样，避免一次性 animCam 被章节运镜/OrbitControls 冲掉
@@ -8742,8 +10636,30 @@ export function useMovieEditor() {
     camTransAdvanceLastAt = 0;
     cameraAnimating = false;
     isCameraTransitioning.value = false;
-    camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
-    controls.target.set(pose.target[0], pose.target[1], pose.target[2]);
+    clipCameraAppliedThisFrame = true;
+    clipCameraMovingThisFrame = u < 0.995;
+    let cx = pose.position[0];
+    let cy = pose.position[1];
+    let cz = pose.position[2];
+    let tx = pose.target[0];
+    let ty = pose.target[1];
+    let tz = pose.target[2];
+    // Plus360：片段运镜也夹回车库内部，避免镜头跑出房子。
+    if (plus360LookActive.value && plus360LookRoot) {
+      const clamped = clampPlus360CameraPose(
+        plus360LookRoot,
+        new THREE.Vector3(cx, cy, cz),
+        new THREE.Vector3(tx, ty, tz)
+      );
+      cx = clamped.position.x;
+      cy = clamped.position.y;
+      cz = clamped.position.z;
+      tx = clamped.target.x;
+      ty = clamped.target.y;
+      tz = clamped.target.z;
+    }
+    camera.position.set(cx, cy, cz);
+    controls.target.set(tx, ty, tz);
     if (Math.abs(camera.fov - pose.fov) > 1e-4) {
       camera.fov = pose.fov;
       camera.updateProjectionMatrix();
@@ -9156,8 +11072,7 @@ export function useMovieEditor() {
     if (selModelNodeId.value === nodeId) return true;
     const display = getHierarchyDisplayIdMap(modelId).get(selModelNodeId.value);
     if (display === nodeId) return true;
-    const node = findHierarchyNode(getModelHierarchy(modelId), nodeId);
-    return !!node?.mergedNodeIds?.includes(selModelNodeId.value);
+    return getHierarchyMergedOwnerMap(modelId).get(selModelNodeId.value) === nodeId;
   }
 
   /** 视口点选后展开右侧模型树祖先并滚到选中项 */
@@ -9232,6 +11147,7 @@ export function useMovieEditor() {
     while (current) {
       if (
         current.userData?.isSelectionHelper ||
+        current.userData?.isPlus360Look ||
         current.userData?.isEdgeLine ||
         current.userData?.isOutlineShell ||
         current.userData?.isBodyHighlightOverlay
@@ -9547,14 +11463,8 @@ export function useMovieEditor() {
     if (!video) return Math.max(0, time);
     const mediaDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
     const storedDur = Number(duration.value) || 0;
-    const reloading = video.dataset.editorReloading === "1";
-    // 换源瞬间 HTMLVideoElement.duration 仍是上一条视频，不能用它把目标时间夹死
-    const maxTime =
-      reloading && storedDur > mediaDur + 0.25
-        ? storedDur
-        : mediaDur > 0
-          ? mediaDur
-          : storedDur;
+    // 时间轴以存储时长为准。媒体 duration 偏短时（换源/未 seek）不能把切章目标夹死。
+    const maxTime = Math.max(storedDur, mediaDur);
     if (!(maxTime > 0)) return Math.max(0, time);
     return Math.max(0, Math.min(time, maxTime));
   }
@@ -9588,13 +11498,7 @@ export function useMovieEditor() {
     if (target == null) return true;
     if (isPresentationSeekRollback(video.currentTime, target)) return false;
     if (isSeekNearTarget(video, target)) return true;
-    // While a seek is outstanding, the pre-seek media clock is not "progress past target".
-    if (
-      presentationPlaybackSession.phase === "seeking" ||
-      presentationSeekTargetTime != null
-    ) {
-      return false;
-    }
+    if (video.seeking) return false;
     // Cached EOF must not count as "already past" an early target (refresh boot race).
     if (isPresentationAtMediaEnd(video) || video.ended) {
       const dur =
@@ -9603,8 +11507,12 @@ export function useMovieEditor() {
         return false;
       }
     }
-    // Seek cleared: follow media only once it has actually advanced past the target while playing.
-    return !video.paused && video.currentTime > target + CHAPTER_TIME_EPS;
+    // 交互跳转未落点：旧时钟不能当成「已经播过目标」。
+    if (playbackJumpSeekPending) {
+      return Math.abs(video.currentTime - target) < (isCoarsePointerDevice() ? 1.25 : 0.55);
+    }
+    // 原地续播 / 自动播放：媒体正在往前走，跟直播钟。
+    return !video.paused && video.currentTime > target - CHAPTER_TIME_EPS;
   }
 
   async function forceResumeVideoPlayback(
@@ -9740,16 +11648,16 @@ export function useMovieEditor() {
 
     if (seekOk) {
       if (canAdoptPresentationVideoTime(video, target)) {
-        presentationSeekTargetTime = null;
+        clearPlaybackSeekTarget();
         currentTime.value = video.currentTime;
       } else {
-        presentationSeekTargetTime = target;
+        pinPlaybackSeekTarget(target, video);
         currentTime.value = target;
       }
     } else if (shouldPlay || (viewOnly.value || isPreviewMode.value)) {
       // 校验未过也保持目标点：暂停 seek 仍更新 UI，续播则由 resume 继续补。
       // 若媒体已错误回落片头，绝不能用 0 覆盖乐观进度。
-      presentationSeekTargetTime = target;
+      pinPlaybackSeekTarget(target, video);
       currentTime.value = target;
       seekOk = true;
     } else {
@@ -9766,11 +11674,11 @@ export function useMovieEditor() {
       await forceResumeVideoPlayback(video, { requestSeq: req });
       if (req !== undefined && req !== chapterPlaybackRequestSeq) return false;
       if (canAdoptPresentationVideoTime(video, target)) {
-        presentationSeekTargetTime = null;
+        clearPlaybackSeekTarget();
         currentTime.value = video.currentTime;
       } else {
         // 仍未到点或回落片头：钉住目标，交由 scheduleResume 温和重试（最多一次 reseek）
-        presentationSeekTargetTime = target;
+        pinPlaybackSeekTarget(target, video);
         currentTime.value = target;
       }
       return true;
@@ -10298,7 +12206,7 @@ export function useMovieEditor() {
           currentTime.value = v.currentTime;
         }
       } else {
-        currentTime.value = v.currentTime;
+        currentTime.value = peekPlayThroughTime() ?? v.currentTime;
       }
     }
 
@@ -10307,13 +12215,17 @@ export function useMovieEditor() {
       return;
     }
 
-    if ((viewOnly.value || isPreviewMode.value || !v.paused) && !presentationChapterTransition && !seekLocked) {
+    if (
+      (viewOnly.value || isPreviewMode.value || !v.paused || peekPlayThroughTime() != null) &&
+      !presentationChapterTransition &&
+      !seekLocked
+    ) {
       syncPresentationPlaybackFromVideo(v);
     } else if ((viewOnly.value || isPreviewMode.value) && seekLocked) {
       syncPresentationUiFromTimeline();
     }
 
-    const ci = findChIdx(v.currentTime);
+    const ci = findChIdx(resolvePresentationPlaybackTime(v));
 
     if (seekLocked) {
       if (!videoChapterSyncPaused && !chapterNavLock.value && v.paused) {
@@ -10430,7 +12342,7 @@ export function useMovieEditor() {
       const requestTarget = presentationPlaybackSession.targetTime;
       if (canAdoptPresentationVideoTime(v, requestTarget)) {
         presentationPlaybackSession.committedTime = v.currentTime;
-        presentationSeekTargetTime = null;
+        clearPlaybackSeekTarget();
         if (presentationPlaybackSession.intent === "play" && !v.paused) {
           presentationPlaybackSession.phase = "playing";
         } else if (presentationPlaybackSession.intent === "pause") {
@@ -10438,7 +12350,11 @@ export function useMovieEditor() {
         }
       }
     }
-    // 循环 seek 到 0 时可能仍 paused 一帧；只要 UI 认为在播就按真实时间重刷
+    // 循环 seek 到 0 时可能仍 paused 一帧；只要用户仍要播就续上。用户点了暂停则绝不能 play。
+    if (v.paused && isPlaying.value && !editorUserWantsPaused) {
+      void v.play().catch(() => {});
+      return;
+    }
     if (v.paused && !isPlaying.value && !presentationExpectPlaying) return;
     lastVideoPlaybackSyncTime = Number.POSITIVE_INFINITY;
     if (!v.paused) {
@@ -10964,14 +12880,38 @@ export function useMovieEditor() {
     if (chAnimWallclock || totalPlaying.value) {
       stopChapterAnimation();
     }
-    if (video.paused || video.ended) {
-      // 用户点播放：清掉残留 seek 锁，否则进度条/动画组件会一直不动
+    const mediaPlaying = !!(video && !video.paused && !video.ended);
+    if (!editorUserWantsPaused && isPlaying.value && mediaPlaying) {
+      noteEditorPauseIntent();
+      try {
+        video.pause();
+      } catch {
+        /* ignore */
+      }
+      chapterPlayTarget.value = null;
+      stopChapterAnimation();
+      syncCurrentChapterAnimationFromVideo();
+      showPlaybackHint();
+      return;
+    }
+    if (video.paused || video.ended || editorUserWantsPaused || !isPlaying.value) {
+      // 用户点播放：清掉残留 seek 锁。原地续播立刻跟直播钟；
+      // 若刚点过其他章、跳转还没落到末帧，则保留 jump pin，避免从旧时钟开播。
+      noteEditorPlayIntent();
       clearPlaybackSeekLocks();
+      if (!playbackJumpSeekPending) clearPlaybackSeekTarget();
       playbackCameraUserOverride = false;
       isPlaying.value = true;
       chapterPlayTarget.value = null;
-      setVideoChapterSyncPaused(true);
-      if (video.ended || video.currentTime >= Math.max((duration.value || video.duration || 0) - CHAPTER_END_EPS, 0)) {
+      const pinned =
+        playbackJumpSeekPending && presentationSeekTargetTime != null
+          ? presentationSeekTargetTime
+          : null;
+      if (
+        pinned == null &&
+        (video.ended ||
+          video.currentTime >= Math.max((duration.value || video.duration || 0) - CHAPTER_END_EPS, 0))
+      ) {
         try {
           video.currentTime = 0;
           currentTime.value = 0;
@@ -10979,24 +12919,22 @@ export function useMovieEditor() {
           currentTime.value = 0;
         }
       }
+      if (pinned != null && Number.isFinite(pinned)) {
+        startPlayThroughClock(pinned);
+        kickMediaSeek(pinned, true);
+      } else {
+        startPlayThroughClock(Number.isFinite(currentTime.value) ? currentTime.value : video.currentTime || 0);
+      }
       void video.play().catch(() => {
-        isPlaying.value = false;
+        if (editorUserWantsPaused) isPlaying.value = false;
         void waitForVideoReady().then(ok => {
           if (!ok || !videoEl.value) return;
-          isPlaying.value = true;
-          void videoEl.value.play().catch(() => {
-            isPlaying.value = false;
-          });
+          // 用户可能已再次点暂停：迟到的 resume 不得把 isPlaying 又翻回 true，
+          // 否则后续暂停切章会被判成播放切章，落到段首（用例 10/26 串台）。
+          if (editorUserWantsPaused || !isPlaying.value) return;
+          void videoEl.value.play().catch(() => {});
         });
-      }).finally(() => {
-        setVideoChapterSyncPaused(false);
       });
-    } else {
-      isPlaying.value = false;
-      video.pause();
-      chapterPlayTarget.value = null;
-      stopChapterAnimation();
-      syncCurrentChapterAnimationFromVideo();
     }
     showPlaybackHint();
   }
@@ -11011,9 +12949,19 @@ export function useMovieEditor() {
         canAdoptPresentationVideoTime(video, presentationPlaybackSession.targetTime)
       ) {
         presentationPlaybackSession.committedTime = video.currentTime;
-        presentationSeekTargetTime = null;
+        clearPlaybackSeekTarget();
         presentationPlaybackSession.phase = "playing";
       }
+    } else if (editorUserWantsPaused) {
+      const video = videoEl.value;
+      if (video && !video.paused) {
+        try {
+          video.pause();
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
     }
     isPlaying.value = true;
     playbackHintVisible.value = false;
@@ -11022,26 +12970,28 @@ export function useMovieEditor() {
       presentationExpectPlaying = true;
     }
     const video = videoEl.value;
-    const ch = video ? getPlaybackChapterAtTime(video.currentTime) : null;
-    if (!viewOnly.value && !isPreviewMode.value) {
-      if (ch) {
+    if (isUserChapterCameraSwitchActive()) {
+      syncIntroPresentation();
+      return;
+    }
+    const ch = video ? getPlaybackChapterAtTime(resolvePresentationPlaybackTime(video)) : null;
+    if (ch) {
+      if (!playbackCacheByChapterId.has(ch.id)) {
         buildChapterPlaybackCacheFromClips(ch);
-        const elapsed = getChapterAnimElapsed(ch, video.currentTime);
-        clipPlayCameraOrigin = resolvePlaybackCameraFrom(ch, elapsed);
-        applyClipCameraAtElapsed(ch, elapsed);
-        if (chapterHasAnimation(ch) || chapterHasAnyModelEdits(ch)) {
-          ensureVideoSyncedChapterAnimation();
-        }
-        syncClipProgressFromVideoTime(video.currentTime);
       }
-    } else if (ch && chapterHasAnimation(ch)) {
-      buildChapterPlaybackCacheFromClips(ch);
-      const elapsed = getChapterAnimElapsed(ch, video.currentTime);
-      clipPlayCameraOrigin = resolvePlaybackCameraFrom(ch, elapsed);
-      ensureVideoSyncedChapterAnimation();
+      const elapsed = getChapterAnimElapsed(ch, resolvePresentationPlaybackTime(video));
+      clipPlayCameraOrigin = resolvePlaybackCameraFrom(ch, elapsed) ?? clipPlayCameraOrigin;
+      if (!isUserChapterCameraSwitchActive() && !viewOnly.value && !isPreviewMode.value) {
+        applyClipCameraAtElapsed(ch, elapsed);
+      }
+      if (chapterHasAnimation(ch) || chapterHasAnyModelEdits(ch)) {
+        ensureVideoSyncedChapterAnimation();
+      }
+      if (!viewOnly.value && !isPreviewMode.value) {
+        syncClipProgressFromVideoTime(resolvePresentationPlaybackTime(video));
+      }
     }
     syncIntroPresentation();
-    syncComposerMsaaSamples();
   }
 
   function onVideoPause() {
@@ -11088,7 +13038,18 @@ export function useMovieEditor() {
       syncPresentationUiFromTimeline(presentationDisplayTime.value);
       return;
     }
-    if (presentationChapterTransition || videoChapterSyncPaused) {
+    if (isEditorSeekPauseNoise()) {
+      const video = videoEl.value;
+      if (video && video.paused && !video.ended && !editorUserWantsPaused) {
+        void video.play().catch(() => {});
+      }
+      return;
+    }
+    if (!editorUserWantsPaused) {
+      const video = videoEl.value;
+      if (video && video.paused && !video.ended) {
+        void video.play().catch(() => {});
+      }
       return;
     }
     // 循环开启时，播到片尾会先触发 pause 再 ended；勿清锁
@@ -11100,6 +13061,8 @@ export function useMovieEditor() {
       }
     }
     isPlaying.value = false;
+    presentationExpectPlaying = false;
+    stopPlayThroughClock();
     stopChapterAnimation();
     // 编辑态停播：清 playTarget，并回到当前章起始帧预览。
     // 若仍按 video.currentTime 套结束位移，再切动画/点选子模型会把错误姿态写进编辑态。
@@ -11858,17 +13821,44 @@ export function useMovieEditor() {
     if (!objs.length) return;
     const isRoot = !nodeId;
     const skipOutline = opts?.skipOutlineRebuild === true;
+    // 还原目标必须按「当前正在播放/编辑的这一章」的作者设置还原，
+    // 不能用「默认全显示」：否则上一章的动画目标被还原时会盖掉本章 nodeConfigs 的隐藏/外观，
+    // 表现为「播到本章还混着上一章的参数 / 该藏的没藏」。
+    const activeChapter =
+      (chAnimChapterId ? chapters.value.find(c => c.id === chAnimChapterId) : null) ??
+      selectedChapter.value ??
+      null;
+    const chapterVisualCfg: ModelConfig = (() => {
+      const cfg: ModelConfig = createDefaultModelConfig();
+      if (opts?.forceHidden) {
+        cfg.visible = false;
+        return cfg;
+      }
+      if (!activeChapter) return cfg;
+      const resolved = getModelConfig(readModelConfigForTarget(activeChapter, modelId, nodeId));
+      const playbackHot = !!(
+        _chAnimLock ||
+        chapterPlayTarget.value ||
+        isPlaying.value ||
+        (videoEl.value && !videoEl.value.paused)
+      );
+      return {
+        ...cfg,
+        visible: resolved.visible !== false,
+        outline: playbackHot ? false : !!resolved.outline,
+        wireframe: playbackHot ? false : !!resolved.wireframe,
+        highlight: playbackHot ? false : !!resolved.highlight,
+        outlineColor: resolved.outlineColor,
+        wireframeColor: resolved.wireframeColor,
+        modelHighlightColor: resolved.modelHighlightColor,
+        intro: resolved.intro ?? ""
+      };
+    })();
     if (opts?.bindPose) {
-      const visualCfg = createDefaultModelConfig();
-      if (opts.forceHidden) visualCfg.visible = false;
       for (const obj of objs) {
         delete obj.userData._clipVisualSig;
         resetObject3DTransformToDefault(model, obj, isRoot);
-        if (opts.forceHidden) {
-          obj.visible = false;
-          continue;
-        }
-        applyModelVisualOnly(model, obj, visualCfg, skipOutline);
+        applyModelVisualOnly(model, obj, chapterVisualCfg, skipOutline);
       }
       return;
     }
@@ -12550,7 +14540,7 @@ export function useMovieEditor() {
     const model = models.value.find(m => m.id === modelId);
     const modelName = model?.name || modelId;
     if (!nodeId) return modelName;
-    const node = findHierarchyNode(getModelHierarchy(modelId), nodeId);
+    const node = findHierarchyNodeCached(modelId, nodeId);
     return `${modelName} / ${node?.name || nodeId}`;
   }
 
@@ -12564,10 +14554,9 @@ export function useMovieEditor() {
       }
       const nodeConfigs = (raw as ModelConfig).nodeConfigs;
       if (!nodeConfigs) continue;
-      const tree = getModelHierarchy(modelId);
       const seen = new Set<string>();
       for (const [nid, ncfg] of Object.entries(nodeConfigs)) {
-        const displayId = resolveDisplayNodeId(tree, nid);
+        const displayId = resolveDisplayNodeIdCached(modelId, nid);
         if (seen.has(displayId)) continue;
         seen.add(displayId);
         const nodeCfg = getModelConfig((nodeConfigs[displayId] as ModelConfig) ?? (ncfg as ModelConfig));
@@ -13085,7 +15074,7 @@ export function useMovieEditor() {
   function clearProjectedAnimForTarget(ch: Chapter, modelId: string, nodeId: string | null) {
     const nodeIds = new Set<string | null>([nodeId]);
     if (nodeId) {
-      const displayId = resolveDisplayNodeId(getModelHierarchy(modelId), nodeId);
+      const displayId = resolveDisplayNodeIdCached(modelId, nodeId);
       if (displayId) nodeIds.add(displayId);
     }
     for (const nid of nodeIds) {
@@ -13930,7 +15919,7 @@ export function useMovieEditor() {
           cfg.animation = false;
           return;
         }
-        const displayId = resolveDisplayNodeId(getModelHierarchy(modelId), nodeId);
+        const displayId = resolveDisplayNodeIdCached(modelId, nodeId);
         const nodeCfg = ch.modelConfigs[modelId]?.nodeConfigs?.[displayId];
         if (!nodeCfg) return;
         delete nodeCfg.animConfig;
@@ -15032,8 +17021,9 @@ export function useMovieEditor() {
       modelConfigOutlinePass.edgeThickness = 1.35;
       modelConfigOutlinePass.edgeGlow = 0;
     } else {
-      modelConfigOutlinePass.edgeStrength = 7;
-      modelConfigOutlinePass.edgeThickness = 2;
+      modelConfigOutlinePass.downSampleRatio = 1;
+      modelConfigOutlinePass.edgeStrength = 4.8;
+      modelConfigOutlinePass.edgeThickness = 1.2;
       // 编辑态关闭 glow，避免拖动镜头时边缘发虚、闪锯齿
       modelConfigOutlinePass.edgeGlow = 0;
     }
@@ -15108,7 +17098,8 @@ export function useMovieEditor() {
     const mesh = obj as THREE.Mesh;
     const line = obj as THREE.LineSegments;
     const geo = mesh.isMesh ? mesh.geometry : line.isLineSegments ? line.geometry : null;
-    if (geo?.userData?.isOverlayGeometry) geo.dispose();
+    // 缓存中的边线几何是共享资源（isContourEdgeSource），只能由缓存兜底回收，这里不 dispose
+    if (geo?.userData?.isOverlayGeometry && !geo.userData.isContourEdgeSource) geo.dispose();
     const mat = mesh.isMesh ? mesh.material : line.isLineSegments ? line.material : null;
     if (mat) {
       if (Array.isArray(mat)) mat.forEach(item => item.dispose());
@@ -15299,6 +17290,26 @@ export function useMovieEditor() {
     for (const mesh of highlightMeshes) restoreBodyHighlight(mesh);
   }
 
+  /** 切章先拆掉全部编辑器外观叠加。未在本章/当前片段勾选的轮廓/线框/高亮不得残留。 */
+  function stripAllEditorVisualOverlays() {
+    cancelAllPendingVisualRebuilds();
+    for (const root of meshes.values()) {
+      const owners = new Set<string>();
+      traverseObject3DSafely(root, o => {
+        const co = o.userData?.configOutlineOwner as string | undefined;
+        const wo = o.userData?.wireframeOwner as string | undefined;
+        const ho = o.userData?.bodyHighlightOwner as string | undefined;
+        if (co) owners.add(co);
+        if (wo) owners.add(wo);
+        if (ho) owners.add(ho);
+      });
+      if (owners.size) removeVisualOverlaysForOwners(root, owners);
+    }
+    playbackFxOwnersByModel.clear();
+    playbackVisApplied = [];
+    chapterFxAppliedSignature = "";
+  }
+
   function createCenteredOverlayMesh(
     sourceMesh: THREE.Mesh,
     material: THREE.Material,
@@ -15351,15 +17362,24 @@ export function useMovieEditor() {
     delete mesh.userData.pickHiddenForOutline;
   }
 
-  function createContourEdgeLines(
-    sourceMesh: THREE.Mesh,
-    color: string,
-    opacity: number,
-    thresholdAngle: number,
-    userData: Record<string, unknown>
-  ): THREE.LineSegments | null {
-    const srcGeo = sourceMesh.geometry;
-    if (!srcGeo?.attributes?.position) return null;
+  /**
+   * 边线几何缓存：阈值角 → 源几何 → EdgesGeometry/WireframeGeometry。
+   * EdgesGeometry 对 CAD 高模要几十至上百毫秒（实测单次 88ms），而切视频/切章会把
+   * 同一批源几何反复重建（每次点视频节点都会 restyle 一次描边）。缓存后只算一次。
+   * 缓存里保存的几何是共享资源，取用方必须 clone()。
+   */
+  const contourEdgeGeoCache = new Map<number, WeakMap<THREE.BufferGeometry, THREE.BufferGeometry>>();
+  const CONTOUR_EDGE_CACHE_LIMIT = 96;
+  let contourEdgeCacheTotal = 0;
+
+  function getContourEdgeGeometry(srcGeo: THREE.BufferGeometry, thresholdAngle: number): THREE.BufferGeometry | null {
+    let byGeo = contourEdgeGeoCache.get(thresholdAngle);
+    if (!byGeo) {
+      byGeo = new WeakMap();
+      contourEdgeGeoCache.set(thresholdAngle, byGeo);
+    }
+    const hit = byGeo.get(srcGeo);
+    if (hit) return hit;
 
     const posCount = srcGeo.attributes.position.count;
     const triCount = srcGeo.index ? srcGeo.index.count / 3 : posCount / 3;
@@ -15391,6 +17411,36 @@ export function useMovieEditor() {
       return null;
     }
     edges.userData.isOverlayGeometry = true;
+    edges.userData.isContourEdgeSource = true;
+    // 简单上限：超过阈值后整体清空，避免长期驻留过多边线几何
+    if (contourEdgeCacheTotal >= CONTOUR_EDGE_CACHE_LIMIT) {
+      contourEdgeGeoCache.clear();
+      contourEdgeCacheTotal = 0;
+      byGeo = new WeakMap();
+      contourEdgeGeoCache.set(thresholdAngle, byGeo);
+    }
+    byGeo.set(srcGeo, edges);
+    contourEdgeCacheTotal++;
+    return edges;
+  }
+
+  function createContourEdgeLines(
+    sourceMesh: THREE.Mesh,
+    color: string,
+    opacity: number,
+    thresholdAngle: number,
+    userData: Record<string, unknown>
+  ): THREE.LineSegments | null {
+    const srcGeo = sourceMesh.geometry;
+    if (!srcGeo?.attributes?.position) return null;
+
+    const cached = getContourEdgeGeometry(srcGeo, thresholdAngle);
+    if (!cached) return null;
+    // clone 后线对象拥有独立几何；共享缓存本身标记 isContourEdgeSource，
+    // 由 disposeVisualOverlay 区分处理（克隆体才 dispose，缓存源不 dispose）。
+    const edges = cached.clone();
+    edges.userData.isOverlayGeometry = true;
+    delete edges.userData.isContourEdgeSource;
     const line = new THREE.LineSegments(
       edges,
       new THREE.LineBasicMaterial({
@@ -15399,6 +17449,9 @@ export function useMovieEditor() {
         opacity,
         depthTest: true,
         depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
         // 展示页 SMAA 对 toneMapped 线条更友好；避免额外色调映射加粗锯齿感
         toneMapped: false
       })
@@ -15693,10 +17746,67 @@ export function useMovieEditor() {
     void seekToTimelineTime(t, { userGesture: true });
   }
 
+  function assignVideoCurrentTime(video: HTMLVideoElement, t: number) {
+    try {
+      const fastSeek = (video as HTMLVideoElement & { fastSeek?: (time: number) => void }).fastSeek;
+      if (typeof fastSeek === "function") fastSeek.call(video, t);
+      else video.currentTime = t;
+    } catch {
+      try {
+        video.currentTime = t;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function clearDeferredMediaSeek() {
+    deferredMediaSeekGen++;
+    if (deferredMediaSeekTimer) {
+      window.clearTimeout(deferredMediaSeekTimer);
+      deferredMediaSeekTimer = 0;
+    }
+  }
+
+  /**
+   * 播放切章：3D 已按目标时刻提交。PIP 必须跟到对应时间，但 currentTime= 可能堵主线程，
+   * 所以让出一两帧再 seek，换源未就绪则重试。
+   */
+  function scheduleDeferredMediaSeek(target: number, keepPlaying: boolean) {
+    pinPlaybackSeekTarget(target, videoEl.value);
+    const gen = ++deferredMediaSeekGen;
+    if (deferredMediaSeekTimer) {
+      window.clearTimeout(deferredMediaSeekTimer);
+      deferredMediaSeekTimer = 0;
+    }
+    const startedAt = performance.now();
+    const attempt = (delayMs: number) => {
+      deferredMediaSeekTimer = window.setTimeout(() => {
+        deferredMediaSeekTimer = 0;
+        if (gen !== deferredMediaSeekGen) return;
+        const video = videoEl.value;
+        if (!video) return;
+        const pending = presentationSeekTargetTime;
+        if (pending == null) return;
+        const reloading = video.dataset.editorReloading === "1";
+        if (
+          (reloading || video.readyState < HTMLMediaElement.HAVE_METADATA) &&
+          performance.now() - startedAt < 4000
+        ) {
+          attempt(80);
+          return;
+        }
+        kickMediaSeek(pending, keepPlaying);
+      }, delayMs);
+    };
+    attempt(32);
+  }
+
   /** 交互切章：立刻套目标姿态，视频 seek 后台进行，禁止 await seeked / 整树 reset */
   function kickMediaSeek(target: number, keepPlaying: boolean) {
     const video = videoEl.value;
     if (!video) return;
+    if (editorUserWantsPaused) keepPlaying = false;
     const mediaDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
     const storedDur = Number(duration.value) || 0;
     const reloading = video.dataset.editorReloading === "1";
@@ -15704,7 +17814,7 @@ export function useMovieEditor() {
       mediaDur > 0 &&
       target > mediaDur + 0.25 &&
       (reloading || storedDur > mediaDur + 0.25 || video.readyState < HTMLMediaElement.HAVE_METADATA);
-    presentationSeekTargetTime = target;
+    pinPlaybackSeekTarget(target, video);
     if (durationStale || (reloading && video.readyState < HTMLMediaElement.HAVE_METADATA)) {
       if (keepPlaying) {
         isPlaying.value = true;
@@ -15714,14 +17824,22 @@ export function useMovieEditor() {
     }
     const t = clampVideoTime(target, video);
     if (Math.abs(t - target) > 0.25) {
-      presentationSeekTargetTime = target;
+      pinPlaybackSeekTarget(target, video);
       if (keepPlaying) {
         isPlaying.value = true;
         presentationExpectPlaying = true;
       }
       return;
     }
-    currentTime.value = t;
+    if (Math.abs(video.currentTime - t) <= 0.12 && !video.seeking) {
+      if (keepPlaying) {
+        isPlaying.value = true;
+        presentationExpectPlaying = true;
+        void video.play().catch(() => {});
+      }
+      clearPlaybackSeekTarget();
+      return;
+    }
     ++seekGeneration;
     if (!keepPlaying && !video.paused) {
       try {
@@ -15730,17 +17848,11 @@ export function useMovieEditor() {
         /* ignore */
       }
     }
-    try {
-      video.currentTime = t;
-    } catch {
-      /* ignore */
-    }
+    assignVideoCurrentTime(video, t);
     if (keepPlaying) {
       isPlaying.value = true;
       presentationExpectPlaying = true;
-      if (video.paused || video.ended) {
-        void video.play().catch(() => {});
-      }
+      void video.play().catch(() => {});
     }
   }
 
@@ -15831,6 +17943,7 @@ export function useMovieEditor() {
   }
 
   function snapChapterCameraInstant(ch: Chapter, elapsedSec: number) {
+    if (isUserChapterCameraSwitchActive()) return;
     if (!camera || !controls) return;
     if (playbackCameraUserOverride || viewportInteracting) return;
     if (ch.clips?.some(c => c.camera)) {
@@ -15839,6 +17952,22 @@ export function useMovieEditor() {
     }
     if (!ch.camera) return;
     const frame = getStoredChapterCameraFrame(ch);
+    // 已在目标位姿时直接返回：snapCam 会清掉运镜状态、重算投影矩阵、再补一次 controls.update()。
+    // 播放热路径每帧执行它既白烧主线程，也会和阻尼/用户拖拽抢镜头，表现为「切章后镜头抖」。
+    if (
+      !camTrans &&
+      !chapterNavLock.value &&
+      Math.abs(camera.position.x - frame.position[0]) < 1e-4 &&
+      Math.abs(camera.position.y - frame.position[1]) < 1e-4 &&
+      Math.abs(camera.position.z - frame.position[2]) < 1e-4 &&
+      Math.abs(controls.target.x - frame.target[0]) < 1e-4 &&
+      Math.abs(controls.target.y - frame.target[1]) < 1e-4 &&
+      Math.abs(controls.target.z - frame.target[2]) < 1e-4 &&
+      Math.abs(camera.fov - ch.camera.fov) < 1e-4
+    ) {
+      return;
+    }
+    qaCameraSnapCount++;
     snapCam(frame.position, frame.target, ch.camera.fov);
   }
 
@@ -15847,14 +17976,9 @@ export function useMovieEditor() {
     if (lastPlaybackAppliedChapterId === nextCh.id) return;
     playbackVisualGeneration++;
     cancelAllPendingVisualRebuilds();
-    const keep = new Set(collectAllChapterClipTargetKeys(nextCh));
-    const restore = new Set<string>();
-    for (const k of lastPlaybackAppliedKeys) {
-      if (!keep.has(k)) restore.add(k);
-    }
-    for (const k of lastClipViewportOverlayKeys) {
-      if (!keep.has(k)) restore.add(k);
-    }
+    // 本章也出现的零件同样要先还原。上一章可能把门关掉/停在结束位姿，
+    // 若因为「本章 clips 也有它」就跳过还原，播放切章会把上一章残留带到本章。
+    const restore = new Set<string>([...lastPlaybackAppliedKeys, ...lastClipViewportOverlayKeys]);
     if (restore.size) {
       const nodeKeys: string[] = [];
       const rootKeys: string[] = [];
@@ -15874,10 +17998,7 @@ export function useMovieEditor() {
       }
     }
     if (playbackVisApplied.length) {
-      playbackVisApplied = playbackVisApplied.filter(prev => {
-        if (keep.has(normalizeClipNodeKey(prev.modelId, (prev.obj.userData?.nodeId as string) || null))) {
-          return true;
-        }
+      for (const prev of playbackVisApplied) {
         const nodeId = (prev.obj.userData?.nodeId as string) || null;
         const key = normalizeClipNodeKey(prev.modelId, nodeId);
         if (!restore.has(key)) {
@@ -15886,8 +18007,8 @@ export function useMovieEditor() {
             bindPose: true
           });
         }
-        return false;
-      });
+      }
+      playbackVisApplied = [];
     }
   }
 
@@ -15905,20 +18026,59 @@ export function useMovieEditor() {
     }
   }
 
-  function applyInteractiveChapterVisual(ch: Chapter, timelineTime: number) {
+  function applyInteractiveChapterVisual(
+    ch: Chapter,
+    timelineTime: number,
+    options?: { skipCamera?: boolean; keepPlaying?: boolean }
+  ) {
     const elapsed = Math.max(0, timelineTime - ch.startTime);
     wallclockVisualClipId = null;
     lastClipCameraId = null;
-    restorePlaybackTargetsNotInChapter(ch);
+    if (lastPlaybackAppliedChapterId !== ch.id) {
+      restorePlaybackTargetsNotInChapter(ch);
+    }
+    // 切章必须重套外观：同签名跳过会把上一章描边/线框残留带到本章（播放热路径尤其明显）
+    chapterFxAppliedSignature = "";
+    stripAllEditorVisualOverlays();
     applyChapterVisibilityOnly(ch);
     if (ensurePlaybackCache(ch)) {
-      applyChapterWallclockFrame(ch, elapsed);
-    } else {
+      applyChapterWallclockFrame(ch, elapsed, { skipCamera: options?.skipCamera });
+    } else if (!options?.skipCamera) {
       snapChapterCameraInstant(ch, elapsed);
     }
-    applyChapterHiddenNodes(ch);
+    // 播放热路径：clips 外观强制写一次。hidden/heal 会按 nodeConfig 扫整树，点一下卡 0.6s+。
+    // 展示/预览暂停切章同样走 fast：已先 applyChapterVisibilityOnly，再扫整树会叠出 100ms+ longtask。
+    // 仅当 fast 后根节点全藏（空视口风险）才回退 hidden/heal。
+    if (options?.keepPlaying || viewOnly.value || isPreviewMode.value) {
+      applyPlaybackVisibilityFast(ch, elapsed, true);
+      if (!options?.keepPlaying) {
+        let anyRootVisible = false;
+        for (const root of meshes.values()) {
+          if (root.visible) {
+            anyRootVisible = true;
+            break;
+          }
+        }
+        if (!anyRootVisible) applyChapterHiddenNodes(ch);
+      }
+    } else {
+      applyChapterHiddenNodes(ch);
+    }
+    // 片段 clipVisual 未勾的轮廓/线框/高亮优先保持关（muted owners）；
+    // 其余按本章 nodeConfigs 套用，并清上一章残留。
+    applyChapterNodeAppearance(ch, {
+      playback: !!(options?.keepPlaying || viewOnly.value || isPreviewMode.value),
+      forceClearStale: true,
+      elapsed
+    });
     markPlaybackAppliedChapter(ch);
-    renderViewportFrame();
+    // 展示/预览：切章后马上还会 applyChapterCameraForNav；这里同步 composer.render
+    // 会在旧镜头下白画一帧 GTAO（30–50ms+），叠进点击 longtask。只标脏，与运镜同帧出画。
+    if (!viewOnly.value && !isPreviewMode.value) {
+      renderViewportFrame();
+    } else {
+      requestViewportRender();
+    }
     enqueueChapterCachePrefetch(ch.parentId);
   }
 
@@ -15944,6 +18104,33 @@ export function useMovieEditor() {
         : chapterAtTime(timelineTime) ?? getPlaybackChapterAtTime(timelineTime));
     const resolved = rawChapter ? resolveChapter(rawChapter) : null;
     const ch = resolved?.chapter ?? rawChapter ?? null;
+
+    if (
+      keepPlaying &&
+      ch &&
+      selectedChapterId.value === ch.id &&
+      editPlaybackSyncChapterId === ch.id &&
+      Math.abs((Number(currentTime.value) || 0) - timelineTime) <= 0.12
+    ) {
+      pinChapterPlayback(ch);
+      startPlayThroughClock(timelineTime);
+      currentTime.value = timelineTime;
+      applyChapterCameraForNav(
+        ch,
+        "playback",
+        Math.max(0, timelineTime - (Number(ch.startTime) || 0))
+      );
+      scheduleDeferredMediaSeek(timelineTime, true);
+      if (typeof window !== "undefined") {
+        (window as any).__movieEditorLastCut = {
+          chapterId: ch.id,
+          time: timelineTime,
+          ms: Math.round(performance.now() - cutStartedAt),
+          cached: playbackCacheByChapterId.has(ch.id)
+        };
+      }
+      return;
+    }
 
     chapterPlaybackRequestSeq++;
     pendingClipSyncGen++;
@@ -15971,15 +18158,22 @@ export function useMovieEditor() {
       chAnimChapterId = ch.id;
       if (keepPlaying) {
         pinChapterPlayback(ch);
+        startPlayThroughClock(timelineTime);
+        playbackCameraUserOverride = false;
+        editPlaybackManualCutUntil = performance.now() + 2500;
       } else {
         chapterPlayTarget.value = null;
         chapterSeekPinId = ch.id;
+        stopPlayThroughClock();
+        editPlaybackManualCutUntil = 0;
+        // 暂停切章同样避开随后 1 帧的整树描边/mesh 重同步，否则列表高亮要等 0.6s+
+        skipHeavyMeshResyncUntil = performance.now() + 900;
       }
       editPlaybackSyncChapterId = ch.id;
       editPlaybackSyncElapsed = Math.max(0, timelineTime - ch.startTime);
       editPlaybackCameraChapterId = ch.id;
       const hadCache = playbackCacheByChapterId.has(ch.id);
-      applyInteractiveChapterVisual(ch, timelineTime);
+      applyInteractiveChapterVisual(ch, timelineTime, { skipCamera: true, keepPlaying });
       if (ch.parentId) {
         const parentVideo = getNodeById(nodes.value, ch.parentId);
         if (parentVideo && isVideoNode(parentVideo) && parentVideo.videoSrc) {
@@ -16005,10 +18199,27 @@ export function useMovieEditor() {
       }
       lastVideoPlaybackSyncTime = timelineTime;
       currentTime.value = timelineTime;
-      presentationSeekTargetTime = timelineTime;
+      if (!keepPlaying) {
+        applyChapterCameraForNav(ch, "pauseSwitch");
+      } else {
+        const elapsedAtCut = Math.max(0, timelineTime - (Number(ch.startTime) || 0));
+        // 播放切章一律走章节运镜，落地后再由片段运镜接管。
+        // 若有 clip.camera 就瞬时 snap，会和章节运镜抢镜头，看起来运镜乱套。
+        applyChapterCameraForNav(ch, "playback", elapsedAtCut);
+        noteEditorPlayIntent();
+        isPlaying.value = true;
+        if (video && (video.paused || video.ended)) {
+          void video.play().catch(() => {});
+        }
+      }
+      pinPlaybackSeekTarget(timelineTime, video);
+      // 暂停切章也必须让 video 元素跟到末帧：否则 PIP 画面一直停在旧时钟
+      // （用例 85：currentTime=109.979 而 video.currentTime=29.979，差 80s）。
+      // 仍走后台延后 seek，避开首帧大跨度 seek 的 0.6s+ 主线程卡顿。
+      scheduleDeferredMediaSeek(timelineTime, keepPlaying);
       bumpPlaybackUiRevision();
       unlockVideoAudio();
-      if (presentation) {
+      if (presentation && playbackJumpSeekPending) {
         presentationManualNavUntil = Math.max(
           presentationManualNavUntil,
           performance.now() + 900
@@ -16024,13 +18235,15 @@ export function useMovieEditor() {
         (window as any).__movieEditorCacheSize = playbackCacheByChapterId.size;
       }
     } else {
+      editPlaybackManualCutUntil = 0;
       currentTime.value = timelineTime;
-      presentationSeekTargetTime = timelineTime;
+      pinPlaybackSeekTarget(timelineTime, video);
+      // 无章（时间轴空隙）同样要让 PIP 跟到点击时刻，避免停在旧时钟。
+      scheduleDeferredMediaSeek(timelineTime, keepPlaying);
     }
 
-    requestAnimationFrame(() => {
-      kickMediaSeek(timelineTime, keepPlaying);
-    });
+    // 播放切章：3D 走 play-through；PIP 在下一帧后台 seek 到目标时刻。
+    // 暂停切章不在首帧 video.currentTime= 大跨度 seek（会堵 0.6s+），所以统一走延后 seek。
   }
 
   function seekToTimelineTime(
@@ -16039,22 +18252,31 @@ export function useMovieEditor() {
   ) {
     const video = videoEl.value;
     if (!duration.value) return;
-    const target = video ? clampVideoTime(time, video) : Math.max(0, time);
-    const wasPlaying =
-      viewOnly.value || isPreviewMode.value
-        ? presentationPlaybackSession.intent === "play"
-        : !!(isPlaying.value || (video && !video.paused && !video.ended));
-    const shouldPlay = options?.autoplay ?? wasPlaying;
-    cutPlaybackToTime(target, null, { keepPlaying: shouldPlay });
+    const raw = video ? clampVideoTime(time, video) : Math.max(0, time);
+    const shouldPlay = options?.autoplay ?? !isUserPlaybackPaused();
+    if (!shouldPlay) {
+      const ch = resolveChapterAtTimelineTime(raw);
+      if (ch) {
+        cutPlaybackToTime(chapterLastFrameTime(ch), ch, { keepPlaying: false });
+        return;
+      }
+    }
+    cutPlaybackToTime(raw, null, { keepPlaying: shouldPlay });
   }
 
   async function seekPresentationTimelineTime(target: number, shouldPlay: boolean) {
     const video = videoEl.value;
     if (!video) return;
+    let t = target;
+    if (!shouldPlay) {
+      const ch =
+        getStrictPresentationChapterAtTime(target) ?? getPlaybackChapterAtTime(target);
+      if (ch) t = chapterLastFrameTime(ch);
+    }
     commandPresentationPlayback({
-      targetTime: target,
+      targetTime: t,
       intent: shouldPlay ? "play" : "pause",
-      navChapter: getStrictPresentationChapterAtTime(target),
+      navChapter: getStrictPresentationChapterAtTime(t) ?? getStrictPresentationChapterAtTime(target),
       autoAdvance: false
     });
   }
@@ -16464,9 +18686,7 @@ export function useMovieEditor() {
         skipOverlaySync: false,
         immediatePresent: true
       });
-      if (chapterNeedsOutlineRebuild(playableCh)) {
-        refreshChapterOutlines(playableCh);
-      }
+      maybeRefreshChapterOutlines(playableCh, { deferWhenBusy: !!(autoplay || keepPlaying) });
       if (visualElapsed <= CHAPTER_TIME_EPS) {
         prepareChapterForPreviewPlayback(playableCh);
       } else if (playableCh.clips?.length) {
@@ -16547,9 +18767,7 @@ export function useMovieEditor() {
           skipOutlineRebuild: false,
           skipOverlaySync: false
         });
-        if (chapterNeedsOutlineRebuild(playableCh)) {
-          refreshChapterOutlines(playableCh);
-        }
+        maybeRefreshChapterOutlines(playableCh, { deferWhenBusy: !!(autoplay || keepPlaying) });
         if ((viewOnly.value || isPreviewMode.value) && shouldResume) {
           showPresentationPlaybackHint();
         } else if (viewOnly.value || isPreviewMode.value) {
@@ -16569,9 +18787,7 @@ export function useMovieEditor() {
         skipOverlaySync: false,
         immediatePresent: true
       });
-      if (chapterNeedsOutlineRebuild(playableCh)) {
-        refreshChapterOutlines(playableCh);
-      }
+      maybeRefreshChapterOutlines(playableCh, { deferWhenBusy: !!(autoplay || keepPlaying) });
 
       if (!autoplay) {
         if (viewOnly.value || isPreviewMode.value) {
@@ -16595,10 +18811,10 @@ export function useMovieEditor() {
           if (playbackReq !== chapterPlaybackRequestSeq) return;
           if (repaired || isSeekNearTarget(video, target)) {
             if (isPresentationSeekAcceptable(video, target)) {
-              presentationSeekTargetTime = null;
+              clearPlaybackSeekTarget();
               currentTime.value = video.currentTime;
             } else {
-              presentationSeekTargetTime = target;
+              pinPlaybackSeekTarget(target, video);
               currentTime.value = target;
             }
             await forceResumeVideoPlayback(video, { requestSeq: playbackReq });
@@ -16638,10 +18854,10 @@ export function useMovieEditor() {
         const activeVideo = videoEl.value;
         if (viewOnly.value || isPreviewMode.value) {
           if (activeVideo && isPresentationSeekAcceptable(activeVideo, target)) {
-            presentationSeekTargetTime = null;
+            clearPlaybackSeekTarget();
             currentTime.value = activeVideo.currentTime;
           } else {
-            presentationSeekTargetTime = target;
+            pinPlaybackSeekTarget(target, activeVideo);
             currentTime.value = target;
           }
         } else if (activeVideo) {
@@ -16691,21 +18907,22 @@ export function useMovieEditor() {
   }
 
   function jumpToChapter(ch: Chapter, seekTime?: number) {
-    const video = videoEl.value;
     const presentation = viewOnly.value || isPreviewMode.value;
-    const wasPlaying = presentation
-      ? presentationPlaybackSession.intent === "play"
-      : !!(isPlaying.value || (video && !video.paused && !video.ended));
+    const wasPlaying = !isUserPlaybackPaused();
     const navChapter = presentation ? resolvePresentationNavChapter(ch) : ch;
     const playable = presentation ? resolvePlayableChapterForPresentation(navChapter) : ch;
-    let targetTime =
-      seekTime ??
-      (wasPlaying ? navChapter.startTime : chapterLastFrameTime(playable || navChapter));
-    if (presentation) {
-      targetTime = Math.max(
-        navChapter.startTime,
-        Math.min(targetTime, chapterLastFrameTime(navChapter))
-      );
+    let targetTime: number;
+    if (!wasPlaying) {
+      // 暂停：UI / 进度条 / 左右键一律落到该动画最后完成帧，禁止停在段中或段首
+      targetTime = chapterLastFrameTime(playable || navChapter);
+    } else {
+      targetTime = seekTime ?? navChapter.startTime;
+      if (presentation) {
+        targetTime = Math.max(
+          navChapter.startTime,
+          Math.min(targetTime, chapterLastFrameTime(navChapter))
+        );
+      }
     }
     cutPlaybackToTime(targetTime, ch, { keepPlaying: wasPlaying });
   }
@@ -17175,7 +19392,7 @@ export function useMovieEditor() {
       suspendProjectPersist();
       importingModel.value = true;
       try {
-        await mapPool(setItems, DEFAULT_GLB_LOAD_CONCURRENCY, async item => {
+        await mapPool(setItems, getGlbLoadConcurrency(), async item => {
           const existing = findExistingModelByAsset(item);
           if (existing) {
             adoptSceneModelIdentity(existing, item);
@@ -17428,7 +19645,7 @@ export function useMovieEditor() {
         adoptSceneModelIdentity(m, item);
         customItems.push({ item, m, assetKey: assetKey || m.id });
       }
-      await mapPool(customItems, DEFAULT_GLB_LOAD_CONCURRENCY, async entry => {
+      await mapPool(customItems, getGlbLoadConcurrency(), async entry => {
         proj.models.push(entry.m);
         await loadGLB(entry.m);
         if (!meshes.has(entry.m.id) && editorAlive) {
@@ -17808,6 +20025,16 @@ export function useMovieEditor() {
     if (!chapterNeedsOutlineRebuild(chapter)) return;
     const run = () => {
       if (gen !== chapterNavGeneration) return;
+      // 运镜进行中：全量描边（EdgesGeometry）会同步卡主线程，让到运镜结束后再刷，
+      // 避免「切动画运镜到某一段突然顿一下」。
+      if (camTrans || cameraAnimating || isCameraTransitioning.value) {
+        if (typeof requestIdleCallback === "function") {
+          requestIdleCallback(run, { timeout: 600 });
+        } else {
+          window.setTimeout(run, 400);
+        }
+        return;
+      }
       refreshChapterOutlines(chapter);
     };
     if (typeof requestIdleCallback === "function") {
@@ -18107,6 +20334,7 @@ export function useMovieEditor() {
     videoAnimLastSyncAt = 0;
     playbackCameraUserOverride = false;
     _chAnimLock = false;
+    editPlaybackManualCutUntil = 0;
     clipPlayCameraOrigin = null;
     lastClipCameraId = null;
     editPlaybackSyncChapterId = null;
@@ -18176,6 +20404,7 @@ export function useMovieEditor() {
       });
       return false;
     }
+    if (isUserChapterCameraSwitchActive()) return true;
     if (_chAnimLock && !chAnimWallclock && chAnimChapterId === activeCh.id) return true;
     debugViewPlayback("ensureVideoSyncedChapterAnimation:start", {
       currentTime: video.currentTime,
@@ -18214,7 +20443,9 @@ export function useMovieEditor() {
           ? findActiveClipAtElapsed(_ch.clips, elapsed) ?? (elapsed <= 1e-4 ? _ch.clips[0] : null)
           : null;
       wallclockVisualClipId = activeClip?.id ?? "__none__";
-      applyClipCameraAtElapsed(_ch, elapsed);
+      if (!isUserChapterCameraSwitchActive()) {
+        applyClipCameraAtElapsed(_ch, elapsed);
+      }
     } else {
       syncCurrentChapterAnimationFromVideo();
     }
@@ -19144,12 +21375,11 @@ export function useMovieEditor() {
       return;
     }
     if (isChapterPlaying(ch)) {
-      presentationExpectPlaying = false;
+      noteEditorPauseIntent();
       clearPresentationResumeTimer();
       chapterAutoNext.value = false;
       chapterPlayTarget.value = null;
       chapterSeekPinId = null;
-      isPlaying.value = false;
       clearPlaybackSeekLocks();
       const video = videoEl.value;
       if (video && !video.paused) {
@@ -19166,6 +21396,7 @@ export function useMovieEditor() {
     clearPlaybackSeekLocks();
     cancelCameraTransitionSilently();
     pinChapterPlayback(ch);
+    noteEditorPlayIntent();
     isPlaying.value = true;
     currentTime.value = ch.startTime;
     playChapter(ch);
@@ -20095,6 +22326,8 @@ export function useMovieEditor() {
         navChapter,
         autoAdvance: false
       });
+      // 预览进入后空闲预热章节所需着色器，避免首段动画中途同步编译卡帧
+      scheduleWarmScenePrograms(navChapter ?? undefined);
     });
   }
 
@@ -20227,6 +22460,7 @@ export function useMovieEditor() {
     }
     syncComposerMsaaSamples();
     syncEditorOutlineDownsample();
+    syncMobileGtaoResolution();
     effectiveRenderPixelRatio.value = getRenderPixelRatio();
     if (viewOnly.value) adaptPresentationViewport();
   }
@@ -20275,6 +22509,8 @@ export function useMovieEditor() {
         commitStoredSceneVisuals();
         markSceneAsSavedBaseline();
         enqueueChapterCachePrefetch();
+        // 需求：场景背景默认显示 Plus360 展厅（编辑/预览/展示 全模式一致）
+        schedulePlus360DefaultLook();
         try {
           const srcs = getVideoNodes(nodes.value).map(v =>
             v.videoSrc ? resolveAssetUrl(v.videoSrc) || v.videoSrc : null
@@ -20312,21 +22548,35 @@ export function useMovieEditor() {
     if (chapterIdChanged && prevChapterId) {
       // 落盘/清草稿已在 navigateToChapter 完成；此处只清 UI 选中
       if (!viewOnly.value && !isPreviewMode.value) {
-        selectionEditDrafts.clear();
-        clearLiveAnimEditorState();
-        lastSyncedModelFormChapterId = null;
-
+        const video = videoEl.value;
+        const playbackActive = !!(
+          (video && !video.paused && !video.ended) ||
+          chapterPlayTarget.value ||
+          _chAnimLock ||
+          chAnimWallclock
+        );
+        // 播放中切章保留选中，避免模型树/视口高亮被清空；暂停切章仍按原逻辑清空。
+        if (playbackActive) {
+          if (selModel.value) {
+            syncModelForm(ch);
+          }
+          lastIntroStateKey = "";
+          queueMicrotask(() => {
+            syncIntroPresentation();
+          });
+          return;
+        }
         if (selModelId.value || selModelNodeId.value) {
           selModelNodeId.value = null;
           selModelId.value = null;
-          resetModelFormDefaults();
         }
-
-        // 禁止在此 applyChapterEditorVisualState / resetAllModelsToDefault：
-        // navigate/applyChapter 已处理；此处再刷一遍（尤其大 GLB）会把点击栈卡死。
-        // 仅清 UI 选中与表单即可。
-        modelFormRevision.value++;
         updateSelectionHighlight();
+        // 播放/暂停切章都不要在点击栈里拆片段编辑器：seal + 表单 revision 会堵 0.6–0.9s。
+        lastIntroStateKey = "";
+        queueMicrotask(() => {
+          syncIntroPresentation();
+        });
+        return;
       }
       lastIntroStateKey = "";
       queueMicrotask(() => {
@@ -20403,9 +22653,12 @@ export function useMovieEditor() {
           }
         }
         // 展示页刷新：停在片头，等待用户手势再播（避免无点击自动播放）。
-        void beginPresentationPlayback(getPresentationStartChapter(), {
+        const startCh = getPresentationStartChapter();
+        void beginPresentationPlayback(startCh, {
           autoplay: false
         });
+        // 空闲预热章节着色器，避免用户按下播放后的首段动画卡帧
+        scheduleWarmScenePrograms(startCh);
       }
       return;
     }
@@ -20492,7 +22745,7 @@ export function useMovieEditor() {
       // 无已保存场景时：仍加载模型集/本地模型，保证刷新后默认可见
       await tryLoadPendingModelSet();
       const pending = models.value.filter(m => m.url && !meshes.has(m.id));
-      await mapPool(pending, DEFAULT_GLB_LOAD_CONCURRENCY, async m => {
+      await mapPool(pending, getGlbLoadConcurrency(), async m => {
         await loadGLB(m);
       });
       for (const m of models.value) {
@@ -20592,6 +22845,10 @@ export function useMovieEditor() {
   onUnmounted(() => {
     editorAlive = false;
     editorSessionGen++;
+    if (plus360DefaultTimer != null) {
+      window.clearTimeout(plus360DefaultTimer);
+      plus360DefaultTimer = null;
+    }
     cancelPendingChapterNavWork();
     cancelAnimationFrame(afid);
     afid = 0;
@@ -20599,6 +22856,7 @@ export function useMovieEditor() {
     visibilityRenderController = null;
     clearVideoWarmPool();
     clearSeekableMediaCache();
+    clearDeferredMediaSeek();
     resumeProjectPersist();
     unbindViewportPicking();
     unbindControlsInteraction();
@@ -20610,6 +22868,11 @@ export function useMovieEditor() {
       /* ignore */
     }
     composer = undefined;
+    disposePlus360LookGroup(plus360LookRoot);
+    plus360LookRoot = null;
+    plus360Cube = null;
+    plus360Pmrem = null;
+    plus360LookActive.value = false;
     meshes.forEach((_, id) => rmMesh(id));
     disposeViewportEnvironment(envMap);
     envMap = null;
@@ -20689,6 +22952,363 @@ export function useMovieEditor() {
     };
   }
 
+  function getCameraTransitionProbe() {
+    const pos = camera
+      ? ([camera.position.x, camera.position.y, camera.position.z] as [number, number, number])
+      : null;
+    const tgt = controls
+      ? ([controls.target.x, controls.target.y, controls.target.z] as [number, number, number])
+      : null;
+    const ch =
+      chapters.value.find(c => c.id === selectedChapterId.value) ??
+      chapters.value.find(c => c.id === selectedNodeId.value) ??
+      null;
+    const camMode = pauseSwitchCameraActive
+      ? "pauseSwitch"
+      : playSwitchCameraActive
+        ? "playback"
+        : isUserPlaybackPaused()
+          ? "pauseSwitch"
+          : "playback";
+    return {
+      transitioning: !!(
+        camTrans ||
+        isCameraTransitioning.value ||
+        pauseSwitchCameraActive ||
+        playSwitchCameraActive
+      ),
+      pauseSwitch: pauseSwitchCameraActive,
+      playSwitch: playSwitchCameraActive,
+      dur: camTrans?.dur ?? null,
+      elapsed: camTrans?.elapsed ?? 0,
+      expectedDur: ch ? getChapterCameraSwitchDuration(ch, camMode) : null,
+      from: camTrans?.sp
+        ? ([camTrans.sp.x, camTrans.sp.y, camTrans.sp.z] as [number, number, number])
+        : null,
+      to: camTrans?.ep
+        ? ([camTrans.ep.x, camTrans.ep.y, camTrans.ep.z] as [number, number, number])
+        : null,
+      position: pos,
+      target: tgt,
+      fov: camera?.fov ?? null
+    };
+  }
+
+  function getEditorVisualOwners() {
+    const owners: Array<{ kind: string; owner: string; name: string }> = [];
+    for (const root of meshes.values()) {
+      traverseObject3DSafely(root, o => {
+        if (
+          o.userData?.isSelectionHelper ||
+          o.userData?.isEdgeLine ||
+          o.userData?.isOutlineShell ||
+          o.userData?.isBodyHighlightOverlay
+        ) {
+          return;
+        }
+        const ho = o.userData?.bodyHighlightOwner as string | undefined;
+        const wo = o.userData?.wireframeOwner as string | undefined;
+        const co = o.userData?.configOutlineOwner as string | undefined;
+        if (ho) owners.push({ kind: "highlight", owner: ho, name: o.name || "" });
+        if (wo) owners.push({ kind: "wire", owner: wo, name: o.name || "" });
+        if (co) owners.push({ kind: "outline", owner: co, name: o.name || "" });
+      });
+    }
+    return { count: owners.length, owners: owners.slice(0, 80) };
+  }
+
+  /**
+   * QA-only: count visible LineSegments / Line objects in the current scene.
+   * Overlay line work (wireframe + contour edges) is a common cause of "jagged"
+   * appearance, because GL lines are 1px wide and neither MSAA nor SMAA can widen them.
+   */
+  function getLineOverlayStats() {
+    if (!scene) return null;
+    let lines = 0, edgeLines = 0, wireLines = 0, lineVertices = 0;
+    const sampleNames: string[] = [];
+    scene.traverse(obj => {
+      const line = obj as THREE.LineSegments;
+      if (!(line as unknown as { isLine?: boolean }).isLine) return;
+      if (!obj.visible) return;
+      let parentHidden = false;
+      let p: THREE.Object3D | null = obj.parent;
+      while (p) { if (!p.visible) { parentHidden = true; break; } p = p.parent; }
+      if (parentHidden) return;
+      lines++;
+      const isEdge = !!(obj.userData as { isEdgeLine?: boolean })?.isEdgeLine;
+      const isWire = !!(obj.userData as { isWireframeOnly?: boolean })?.isWireframeOnly;
+      if (isEdge) edgeLines++;
+      if (isWire) wireLines++;
+      const pos = (line.geometry as THREE.BufferGeometry | undefined)?.attributes?.position;
+      if (pos) lineVertices += pos.count;
+      if (sampleNames.length < 6 && obj.name) sampleNames.push(obj.name);
+    });
+    return { lines, edgeLines, wireLines, lineVertices, sampleNames };
+  }
+
+  /**
+   * QA-only helper: hide a family of overlay lines so we can prove how much of the
+   * on-screen "jaggedness" they own. Call with "none" to restore.
+   */
+  function setLineVisibilityFilter(mode: "all" | "edgeLine" | "wireframeOnly" | "none") {
+    if (!scene) return -1;
+    const store = ((scene.userData.__lineVisStore ??= []) as Array<{ obj: THREE.Object3D; visible: boolean }>);
+    if (mode === "none") {
+      for (const rec of store) rec.obj.visible = rec.visible;
+      store.length = 0;
+      renderViewportFrame();
+      return 0;
+    }
+    // always start from the pristine state
+    for (const rec of store) rec.obj.visible = rec.visible;
+    store.length = 0;
+    let n = 0;
+    scene.traverse(obj => {
+      const isLine = !!(obj as unknown as { isLine?: boolean }).isLine;
+      if (!isLine) return;
+      const isEdge = !!(obj.userData as { isEdgeLine?: boolean })?.isEdgeLine;
+      const isWire = !!(obj.userData as { isWireframeOnly?: boolean })?.isWireframeOnly;
+      const match =
+        mode === "all" ? true :
+        mode === "edgeLine" ? isEdge :
+        isWire;
+      if (!match) return;
+      store.push({ obj, visible: obj.visible });
+      obj.visible = false;
+      n++;
+    });
+    renderViewportFrame();
+    return n;
+  }
+
+  /**
+   * QA only：出画节奏探针。用于区分「被 targetFps 节流」和「渲染太慢掉帧」，
+   * 并量化 present interval 的抖动（「一顿一顿」= interval 不齐）。
+   */
+  function getFramePacingProbe() {
+    const sorted = [...qaPresentIntervals].sort((a, b) => a - b);
+    const pick = (q: number) =>
+      sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))] : null;
+    let maxJump = 0;
+    for (let i = 1; i < qaPresentIntervals.length; i++) {
+      const d = Math.abs(qaPresentIntervals[i] - qaPresentIntervals[i - 1]);
+      if (d > maxJump) maxJump = d;
+    }
+    return {
+      targetFps: targetFps.value,
+      displayFps: displayFps.value,
+      presentSamples: qaPresentIntervals.length,
+      presentP50: pick(0.5),
+      presentP95: pick(0.95),
+      presentMax: sorted.length ? sorted[sorted.length - 1] : null,
+      /** 相邻两次出画间隔的最大突变（ms），judder 的核心指标 */
+      maxIntervalJump: Math.round(maxJump * 100) / 100,
+      rafTicks: qaRafTicks,
+      throttleSkips: qaThrottleSkips,
+      /** 渲染像素比（含超采样/降档） */
+      pixelRatio: renderer?.getPixelRatio?.() ?? null,
+      perfScale: isPresentationMode() ? presentationPerfScale : editorPerfScale,
+      /** 展示模式基础渲染比（未乘自适应降档系数）与最近一帧真实渲染耗时 */
+      presentationBaseRatio: isPresentationMode() ? computePresentationBasePixelRatio() : null,
+      presentationPerfFloor: isPresentationMode() ? resolveDesktopPresentationPerfFloor() : null,
+      lastRenderMs: Math.round(lastRenderViewportMs * 100) / 100,
+      renderMsSamples: presentationRenderMs.length,
+      chapterSwitchCount: qaChapterSwitchCount,
+      heavyResyncCount: qaHeavyResyncCount,
+      visibilityApplyCount: qaVisibilityApplyCount,
+      cameraSnapCount: qaCameraSnapCount,
+      lastSwitchChapterIds: [...qaLastSwitchChapterIds],
+      intervals: [...qaPresentIntervals]
+    };
+  }
+
+  function resetFramePacingProbe() {
+    qaPresentIntervals.length = 0;
+    qaThrottleSkips = 0;
+    qaRafTicks = 0;
+    qaChapterSwitchCount = 0;
+    qaHeavyResyncCount = 0;
+    qaVisibilityApplyCount = 0;
+    qaCameraSnapCount = 0;
+    qaLastSwitchChapterIds = [];
+    return true;
+  }
+
+  function getSceneLookProbe() {
+    const bg = scene?.background as THREE.Texture | THREE.Color | null | undefined;
+    // sky/floor 等材质的联合类型（Material | Material[]）无法直接取 .map/.side，统一在探针入口收窄
+    const plus360SkyMat = plus360LookRoot?.userData.sky?.material as THREE.MeshBasicMaterial | undefined;
+    const plus360FloorMat = plus360LookRoot?.userData.floor?.material as THREE.MeshLambertMaterial | undefined;
+    const plus360FloorShadowMat = plus360LookRoot?.userData.floorShadow?.material as
+      | THREE.MeshBasicMaterial
+      | undefined;
+    const plus360ContactMat = plus360LookRoot?.userData.contact?.material as
+      | THREE.MeshBasicMaterial
+      | undefined;
+    return {
+      antialiasingMode: antialiasingMode.value,
+      msaaEnabled: msaaEnabled.value,
+      antialiasStrength: antialiasStrength.value,
+      maxPixelRatio: maxPixelRatio.value,
+      pixelRatio: renderer?.getPixelRatio?.() ?? effectiveRenderPixelRatio.value,
+      /** 后处理链实际生效的采样数（balanced 档 + GTAO 开启时会被强制为 0） */
+      composerSamples: composer?.renderTarget1?.samples ?? null,
+      /** 展示/编辑自适应降分辨率系数，1 = 未降级 */
+      perfScale: isPresentationMode() ? presentationPerfScale : editorPerfScale,
+      cameraSwitchingMotionScale: getRenderMotionScale(),
+      selectionEdgeThickness: outlinePass?.edgeThickness ?? null,
+      selectionEdgeStrength: outlinePass?.edgeStrength ?? null,
+      fxaa: !!fxaaPass?.enabled,
+      smaa: !!smaaPass?.enabled,
+      gtao: !!gtaoPass?.enabled,
+      bloom: !!bloomPass?.enabled,
+      color: !!colorPass?.enabled,
+      hueSat: !!hueSatPass?.enabled,
+      contrast: !!brightContrastPass?.enabled,
+      mobilePresentation: isMobilePresentationView(),
+      preview: isPreviewMode.value,
+      viewOnly: viewOnly.value,
+      plus360: plus360LookActive.value,
+      plus360Root: !!plus360LookRoot,
+      plus360Visible: !!plus360LookRoot?.visible,
+      plus360Cube: !!plus360Cube,
+      plus360Sky: !!plus360LookRoot?.userData.sky,
+      plus360SkySide: plus360SkyMat?.side ?? null,
+      plus360SkyToneMapped: plus360SkyMat?.toneMapped ?? null,
+      plus360SkyColorSpace: plus360SkyMat?.map?.colorSpace ?? null,
+      plus360SkyMap: !!plus360SkyMat?.map,
+      plus360FloorMatType: plus360FloorMat?.type ?? null,
+      plus360FloorScale: plus360LookRoot?.userData.floor?.scale.x ?? null,
+      plus360EnvScale: plus360LookRoot
+        ? {
+            x: plus360LookRoot.userData.env?.scale.x ?? null,
+            y: plus360LookRoot.userData.env?.scale.y ?? null,
+            z: plus360LookRoot.userData.env?.scale.z ?? null
+          }
+        : null,
+      plus360ContactOpacity:
+        ((plus360LookRoot?.userData.contact?.material as THREE.MeshBasicMaterial | undefined)?.opacity ??
+          null) as number | null,
+      plus360ContactVisible: !!plus360LookRoot?.userData.contact?.visible,
+      plus360ShadowMap: !!renderer?.shadowMap?.enabled,
+      plus360ShadowType: renderer?.shadowMap?.type ?? null,
+      plus360ShadowRadius: plus360LookRoot?.userData.dirLight?.shadow?.radius ?? null,
+      plus360ShadowMapSize: plus360LookRoot?.userData.dirLight?.shadow?.mapSize
+        ? [plus360LookRoot.userData.dirLight.shadow.mapSize.x, plus360LookRoot.userData.dirLight.shadow.mapSize.y]
+        : null,
+      plus360DirCast: !!plus360LookRoot?.userData.dirLight?.castShadow,
+      plus360Spec: getPlus360SpecDebug(),
+      plus360LightTilt: plus360LookRoot?.userData.dirLight
+        ? (() => {
+            const p = plus360LookRoot.userData.dirLight.position;
+            const t = plus360LookRoot.userData.dirLight.target.position;
+            const dx = p.x - t.x;
+            const dy = p.y - t.y;
+            const dz = p.z - t.z;
+            const horiz = Math.hypot(dx, dz);
+            return {
+              horiz: Number(horiz.toFixed(3)),
+              height: Number(dy.toFixed(3)),
+              angleDeg: Number(((Math.atan2(horiz, Math.max(dy, 1e-6)) * 180) / Math.PI).toFixed(1))
+            };
+          })()
+        : null,
+      plus360CatcherRecv: !!plus360LookRoot?.userData.catcher?.receiveShadow,
+      plus360CatcherOpacity:
+        ((plus360LookRoot?.userData.catcher?.material as THREE.ShadowMaterial | undefined)?.opacity ??
+          null) as number | null,
+      plus360FloorShadowVisible: !!plus360LookRoot?.userData.floorShadow?.visible,
+      plus360FloorShadowOpacity:
+        ((plus360LookRoot?.userData.floorShadow?.material as THREE.MeshBasicMaterial | undefined)?.opacity ?? null) as number | null,
+      plus360FloorShadowY: plus360LookRoot?.userData.floorShadow?.position.y ?? null,
+      plus360FloorShadowRenderOrder: plus360LookRoot?.userData.floorShadow?.renderOrder ?? null,
+      plus360FloorShadowMapColorSpace: plus360FloorShadowMat?.map?.colorSpace ?? null,
+      plus360ContactY: plus360LookRoot?.userData.contact?.position.y ?? null,
+      plus360ContactScale: plus360LookRoot?.userData.contact?.scale ? [plus360LookRoot.userData.contact.scale.x, plus360LookRoot.userData.contact.scale.y, plus360LookRoot.userData.contact.scale.z] : null,
+      plus360FloorY: plus360LookRoot?.userData.floor?.position.y ?? null,
+      plus360GarageGraded: false,
+      plus360ModelBox: (() => {
+        const b = new THREE.Box3();
+        meshes.forEach(root => b.expandByObject(root));
+        if (b.isEmpty()) return null;
+        const s = new THREE.Vector3();
+        const c = new THREE.Vector3();
+        b.getSize(s);
+        b.getCenter(c);
+        return { min: [b.min.x, b.min.y, b.min.z], max: [b.max.x, b.max.y, b.max.z], size: [s.x, s.y, s.z], center: [c.x, c.y, c.z] };
+      })(),
+      background: bg && "isColor" in bg ? "color" : bg?.type ?? typeof bg,
+      fog: !!scene?.fog,
+      fogNear: scene?.fog && "near" in scene.fog ? (scene.fog as THREE.Fog).near : null,
+      fogFar: scene?.fog && "far" in scene.fog ? (scene.fog as THREE.Fog).far : null,
+      grid: !!gridHelper?.visible,
+      lightsGroup: !!sceneLightsGroup?.visible,
+      toneMapping: renderer?.toneMapping ?? null,
+      exposure: renderer?.toneMappingExposure ?? null,
+      outputColorSpace: renderer?.outputColorSpace ?? null,
+      plus360FloorMapColorSpace: plus360FloorMat?.map?.colorSpace ?? null,
+      plus360ContactMapColorSpace: plus360ContactMat?.map?.colorSpace ?? null
+    };
+  }
+
+  function getPlus360GarageDebug() {
+    const sky = plus360LookRoot?.userData.sky as THREE.Mesh | undefined;
+    if (!sky || !sky.geometry) return null;
+    const geo = sky.geometry as THREE.BufferGeometry;
+    const pos = geo.getAttribute("position") as THREE.BufferAttribute | undefined;
+    const uv = geo.getAttribute("uv") as THREE.BufferAttribute | undefined;
+    const nrm = geo.getAttribute("normal") as THREE.BufferAttribute | undefined;
+    if (!pos) return { error: "no position" };
+    const bands: Record<string, { faces: number; uvU: [number, number]; uvV: [number, number]; yRange: [number, number] }> = {};
+    const triCount = Math.floor(pos.count / 3);
+    const classify = (ny: number) => (ny < -0.5 ? "down" : ny > 0.5 ? "up" : "side");
+    for (let t = 0; t < triCount; t++) {
+      let ny = 0;
+      let nUsed = false;
+      if (nrm) {
+        ny = (nrm.getX(t * 3) + nrm.getX(t * 3 + 1) + nrm.getX(t * 3 + 2)) / 3;
+        nUsed = true;
+      } else {
+        // compute from winding
+        const ax = pos.getX(t * 3), ay = pos.getY(t * 3), az = pos.getZ(t * 3);
+        const bx = pos.getX(t * 3 + 1), by = pos.getY(t * 3 + 1), bz = pos.getZ(t * 3 + 1);
+        const cx = pos.getX(t * 3 + 2), cy = pos.getY(t * 3 + 2), cz = pos.getZ(t * 3 + 2);
+        const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+        const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+        const nx = e1y * e2z - e1z * e2y;
+        const nny = e1z * e2x - e1x * e2z;
+        const nz = e1x * e2y - e1y * e2x;
+        ny = nny / Math.max(0.0001, Math.hypot(nx, nny, nz));
+      }
+      const key = nUsed ? classify(ny) : classify(ny);
+      let u0 = 0, u1 = 0, v0 = 0, v1 = 0, y0 = Infinity, y1 = -Infinity;
+      let haveUv = false;
+      for (let i = 0; i < 3; i++) {
+        const vi = t * 3 + i;
+        const yy = pos.getY(vi);
+        y0 = Math.min(y0, yy); y1 = Math.max(y1, yy);
+        if (uv) {
+          const uu = uv.getX(vi), vv = uv.getY(vi);
+          if (!haveUv) { u0 = u1 = uu; v0 = v1 = vv; haveUv = true; }
+          else { u0 = Math.min(u0, uu); u1 = Math.max(u1, uu); v0 = Math.min(v0, vv); v1 = Math.max(v1, vv); }
+        }
+      }
+      if (!bands[key]) bands[key] = { faces: 0, uvU: [Infinity, -Infinity], uvV: [Infinity, -Infinity], yRange: [Infinity, -Infinity] };
+      const b = bands[key];
+      b.faces++;
+      b.uvU[0] = Math.min(b.uvU[0], u0); b.uvU[1] = Math.max(b.uvU[1], u1);
+      b.uvV[0] = Math.min(b.uvV[0], v0); b.uvV[1] = Math.max(b.uvV[1], v1);
+      b.yRange[0] = Math.min(b.yRange[0], y0); b.yRange[1] = Math.max(b.yRange[1], y1);
+    }
+    const round = (n: number) => Number(n.toFixed(3));
+    return Object.fromEntries(
+      Object.entries(bands).map(([k, b]) => [
+        k,
+        { faces: b.faces, uvU: [round(b.uvU[0]), round(b.uvU[1])], uvV: [round(b.uvV[0]), round(b.uvV[1])], yRange: [round(b.yRange[0]), round(b.yRange[1])] }
+      ])
+    );
+  }
+
   function getVisibilityAudit() {
     const out: Array<{
       modelId: string;
@@ -20741,14 +23361,242 @@ export function useMovieEditor() {
     return out;
   }
 
+  /**
+   * QA：逐节点核对「本章作者设置」是否严格生效（显隐/描边/线框/高亮）。
+   * 期望值与 applyChapterModelState 完全同源（nodeConfigs 优先，未编辑子节点回默认），
+   * 实际值直接读渲染态（visible 链 / configOutlineOwner / wireframeOwner / bodyHighlightOwner），
+   * 用于定位「切到该动画时外观没按设置执行 / 没及时更新 / 混用了别的节点参数」。
+   */
+  function getChapterParamAudit(chapterId?: string | null) {
+    const ch =
+      (chapterId ? chapters.value.find(c => c.id === chapterId) : null) ??
+      chapters.value.find(c => c.id === (chAnimChapterId ?? "")) ??
+      chapters.value.find(c => c.id === selectedChapterId.value) ??
+      null;
+    if (!ch) return null;
+    const def = defaultModelCfg();
+    const rows: Array<Record<string, unknown>> = [];
+    let mismatch = 0;
+    let checked = 0;
+
+    const worldVisible = (obj: THREE.Object3D) => {
+      let cur: THREE.Object3D | null = obj;
+      while (cur) {
+        if (cur.visible === false) return false;
+        cur = cur.parent;
+      }
+      return true;
+    };
+    const readFx = (obj: THREE.Object3D, ownerKey: string) => {
+      let outline = false;
+      let wireframe = false;
+      let highlight = false;
+      const presentOwners = new Set<string>();
+      obj.traverse(c => {
+        if (isModelVisualOverlay(c)) return;
+        if (!(c instanceof THREE.Mesh)) return;
+        const co = c.userData.configOutlineOwner as string | undefined;
+        const wo = c.userData.wireframeOwner as string | undefined;
+        const ho = c.userData.bodyHighlightOwner as string | undefined;
+        if (co) presentOwners.add(`outline:${co}`);
+        if (wo) presentOwners.add(`wire:${wo}`);
+        if (ho) presentOwners.add(`hi:${ho}`);
+        if (co === ownerKey) outline = true;
+        if (wo === ownerKey) wireframe = true;
+        if (ho === ownerKey) highlight = true;
+      });
+      return { outline, wireframe, highlight, presentOwners: [...presentOwners] };
+    };
+
+    for (const m of models.value) {
+      const root = meshes.get(m.id);
+      if (!root) continue;
+      const raw = ch.modelConfigs?.[m.id] as ModelConfig | undefined;
+      const hasRootEdits = chapterRootModelHasEdits(ch, m.id);
+      const hasNodeEdits = chapterNodeConfigsHaveEdits(ch, m.id);
+      if (!hasRootEdits && !hasNodeEdits) continue;
+      const rootCfg = raw && hasRootEdits ? getModelConfig(raw) : def;
+      const rootExpVisible = rootCfg.visible !== false;
+
+      const project = (
+        name: string,
+        nodeId: string | null,
+        ownerKey: string,
+        expCfg: ModelConfig,
+        obj: THREE.Object3D,
+        expVisible: boolean
+      ) => {
+        checked++;
+        const exp = {
+          visible: expVisible,
+          outline: !!expCfg.outline,
+          wireframe: !!expCfg.wireframe,
+          highlight: !!expCfg.highlight
+        };
+        const act = { visible: worldVisible(obj), ...readFx(obj, ownerKey) };
+        const bad: string[] = [];
+        if (exp.visible !== act.visible) bad.push("visible");
+        if (act.visible && exp.visible) {
+          if (exp.outline !== act.outline) bad.push("outline");
+          if (exp.wireframe !== act.wireframe) bad.push("wireframe");
+          if (exp.highlight !== act.highlight) bad.push("highlight");
+        }
+        if (bad.length) {
+          mismatch++;
+          rows.push({
+            chapterId: ch.id,
+            chapterName: ch.name,
+            modelId: m.id,
+            name,
+            nodeId,
+            ownerKey,
+            exp,
+            act,
+            bad
+          });
+        }
+      };
+
+      project(root.name || "root", null, `root:${m.id}`, rootCfg, root, rootExpVisible);
+
+      // 递归带祖先期望显隐：父节点「显示关闭」时，子孙也应为隐藏（否则审计会误报 visible）
+      const walk = (obj: THREE.Object3D, ancestorVisible: boolean) => {
+        if (isModelVisualOverlay(obj)) return;
+        if (obj !== root) {
+          const nodeId = obj.userData?.nodeId as string | undefined;
+          if (nodeId) {
+            const displayId = resolveDisplayNodeIdCached(m.id, nodeId);
+            const nodeCfgRaw = raw?.nodeConfigs?.[displayId] ?? raw?.nodeConfigs?.[nodeId];
+            const nodeCfg = nodeCfgRaw ? getModelConfig(nodeCfgRaw as ModelConfig) : null;
+            const edited = !!nodeCfg && modelHasEditsForConfig(nodeCfg, def, m, displayId);
+            const ownVisible = edited ? nodeCfg!.visible !== false : true;
+            const expVisible = ancestorVisible && ownVisible;
+            // 与 applyChapterModelState 一致：未编辑子节点回默认外观（不继承根外观）
+            // ownerKey 用 displayId：合并材质子节点（mergedNodeIds）的描边记在归属节点上
+            project(
+              (nodeCfgRaw as { name?: string } | undefined)?.name || obj.name || nodeId,
+              nodeId,
+              displayId,
+              edited ? nodeCfg! : def,
+              obj,
+              expVisible
+            );
+            for (const c of obj.children) walk(c, expVisible);
+            return;
+          }
+        }
+        for (const c of obj.children) walk(c, ancestorVisible);
+      };
+      walk(root, rootExpVisible);
+    }
+    return {
+      chapterId: ch.id,
+      chapterName: ch.name,
+      runtime: { chAnimChapterId, chAnimWallclock, chAnimLock: _chAnimLock },
+      checked,
+      mismatch,
+      rows
+    };
+  }
+
+  /**
+   * QA：把本章 nodeConfigs 的每个 key 解析成 displayId，并列出实际收集到的对象，
+   * 用于定位「描边/线框/显隐套错节点」（key→displayId→Object3D 归属链）。
+   */
+  function getNodeConfigResolve(chapterId?: string | null) {
+    const ch =
+      (chapterId ? chapters.value.find(c => c.id === chapterId) : null) ??
+      chapters.value.find(c => c.id === (chAnimChapterId ?? "")) ??
+      chapters.value.find(c => c.id === selectedChapterId.value) ??
+      null;
+    if (!ch) return null;
+    const entries: Array<Record<string, unknown>> = [];
+    for (const m of models.value) {
+      const root = meshes.get(m.id);
+      if (!root) continue;
+      const raw = ch.modelConfigs?.[m.id] as ModelConfig | undefined;
+      if (!raw?.nodeConfigs) continue;
+      for (const [key, cfgRaw] of Object.entries(raw.nodeConfigs)) {
+        const cfg = cfgRaw as ModelConfig;
+        const displayId = resolveDisplayNodeIdCached(m.id, key);
+        const objs = collectObjectsForNodeId(root, displayId);
+        entries.push({
+          modelId: m.id,
+          key,
+          displayId,
+          fx: {
+            visible: cfg.visible,
+            outline: !!cfg.outline,
+            wireframe: !!cfg.wireframe,
+            highlight: !!cfg.highlight,
+            outlineColor: cfg.outlineColor
+          },
+          objs: objs.map(o => ({
+            nodeId: (o.userData?.nodeId as string) ?? null,
+            mergedNodeId: (o.userData?.mergedNodeId as string) ?? null,
+            host: !!o.userData?.materialGroupHost,
+            name: o.name,
+            isMesh: !!(o as THREE.Mesh).isMesh,
+            children: o.children?.length ?? 0
+          }))
+        });
+      }
+    }
+    return { chapterId: ch.id, chapterName: ch.name, entries };
+  }
+
+  /** QA：极轻量切章同步探针（每帧可调，无分配） */
+  function getChapterSyncProbe() {
+    return {
+      ch: chAnimChapterId,
+      edit: editPlaybackSyncChapterId,
+      el: Math.round(editPlaybackSyncElapsed * 1000) / 1000,
+      wc: chAnimWallclock,
+      lock: _chAnimLock,
+      playTargetId: chapterPlayTarget.value?.id ?? null,
+      seekPinId: chapterSeekPinId,
+      uiChapterId: getActiveChapterIdForUi(),
+      skipHeavyUntil: Math.round(skipHeavyMeshResyncUntil),
+      now: Math.round(performance.now())
+    };
+  }
+
+  /** QA：整棵树（所有可见对象）的位姿哈希，取 1e-4 精度，避免采样遗漏深层动画节点 */
+  function getPoseHashAll() {
+    let h = 0;
+    let n = 0;
+    let vis = 0;
+    let visMesh = 0;
+    meshes.forEach((root, modelId) => {
+      for (let i = 0; i < modelId.length; i++) h = (h * 31 + modelId.charCodeAt(i)) | 0;
+      traverseObject3DSafely(root, obj => {
+        const q = obj.quaternion;
+        const p = obj.position;
+        const s = obj.scale;
+        const vals = [p.x, p.y, p.z, q.x, q.y, q.z, q.w, s.x, s.y, s.z];
+        for (const v of vals) h = (h * 31 + Math.round(v * 10000)) | 0;
+        h = (h * 31 + (obj.visible ? 1 : 0)) | 0;
+        if (obj.visible) {
+          vis++;
+          if ((obj as any).isMesh) visMesh++;
+        }
+        n++;
+      });
+    });
+    return { h, n, vis, visMesh };
+  }
+
   function getScenePoseDigest() {
     const round3 = (n: number) => Math.round(n * 1000) / 1000;
+    // Rotations must be part of the digest: a model segment can be a pure in-place rotation
+    // (position/scale unchanged), and without q the digest falsely reports "frozen".
     const samples: Array<{
       modelId: string;
       name: string;
       visible: boolean;
       p: [number, number, number];
       s: number;
+      q: [number, number, number, number];
       vis: string | null;
     }> = [];
     meshes.forEach((root, modelId) => {
@@ -20761,12 +23609,159 @@ export function useMovieEditor() {
           visible: obj.visible,
           p: [round3(obj.position.x), round3(obj.position.y), round3(obj.position.z)],
           s: round3(obj.scale.x),
+          q: [
+            round3(obj.quaternion.x),
+            round3(obj.quaternion.y),
+            round3(obj.quaternion.z),
+            round3(obj.quaternion.w)
+          ],
           vis: typeof obj.userData._clipVisualSig === "string" ? obj.userData._clipVisualSig : null
         });
         n++;
       });
     });
     return samples;
+  }
+
+  /** QA：导出当前章节实际使用的播放时间轴（clips + 预烘焙窗口），用于核对动画窗对齐 */
+  function getPlaybackTimelineProbe(chapterId?: string | null) {
+    const ch =
+      (chapterId ? chapters.value.find(c => c.id === chapterId) : null) ??
+      chapters.value.find(c => c.id === (chAnimChapterId ?? "")) ??
+      selectedChapter.value ??
+      null;
+    if (!ch) return null;
+    if (chapterPlaybackCache?.chapterId !== ch.id) adoptPlaybackCache(ch);
+    const cache = chapterPlaybackCache?.chapterId === ch.id ? chapterPlaybackCache : null;
+    return {
+      chapterId: ch.id,
+      name: ch.name,
+      startTime: ch.startTime,
+      endTime: ch.endTime,
+      hasClips: !!(ch.clips?.length),
+      clips: (ch.clips || []).map(c => ({
+        id: c.id,
+        start: c.start,
+        end: c.end,
+        pauseTime: c.pauseTime ?? null,
+        animTime: c.animTime ?? null,
+        camera: c.camera ? { position: c.camera.position, target: c.camera.target, fov: c.camera.fov, transitionSec: c.camera.transitionSec ?? null } : null,
+        targets: (c.targets || []).map(t => ({
+          modelId: t.modelId,
+          nodeId: t.nodeId ?? null,
+          pauseTime: t.pauseTime ?? null,
+          animTime: t.animTime ?? null,
+          easing: t.easing ?? null,
+          pivot: t.pivot ?? null,
+          startPos: t.startPos,
+          endPos: t.endPos,
+          startRot: t.startRot,
+          endRot: t.endRot,
+          clipVisual: t.clipVisual
+            ? {
+                outline: !!t.clipVisual.outline,
+                wireframe: !!t.clipVisual.wireframe,
+                highlight: !!t.clipVisual.highlight,
+                visible: t.clipVisual.visible,
+                outlineColor: t.clipVisual.outlineColor ?? null,
+                wireframeColor: t.clipVisual.wireframeColor ?? null,
+                modelHighlightColor: t.clipVisual.modelHighlightColor ?? null
+              }
+            : null
+        }))
+      })),
+      cacheMaxDur: cache?.maxDur ?? null,
+      cacheTargets:
+        (cache?.targets as any[] | undefined)?.map(e => ({
+          modelId: e.modelId,
+          nodeId: e.nodeId ?? null,
+          firstStart: e.firstStart ?? null,
+          lastEnd: e.lastEnd ?? null,
+          windows: (e.pbWindows || []).map((w: any) => ({
+            start: w.start,
+            end: w.end,
+            animDur: w.animDur,
+            clipId: w.clipId ?? null,
+            clipStart: w.clipStart,
+            clipEnd: w.clipEnd
+          }))
+        })) ?? null,
+      runtime: {
+        chAnimChapterId,
+        chAnimWallclock,
+        chAnimLock: _chAnimLock,
+        wallclockMaxDur: chAnimWallclockMaxDur,
+        editPlaybackSyncChapterId,
+        editPlaybackSyncElapsed
+      }
+    };
+  }
+
+  function getThreeDebug() {
+    if (!scene || !camera) return null;
+    const ray = new THREE.Raycaster();
+    const ndcPts = [
+      [0, 0.97], [0, 0.9], [0, 0.8], [0, 0.7], [0, 0.6], [0, 0.5],
+      [0, 0.3], [0, 0.1], [0, 0.0], [0, -0.3], [0, -0.6], [0, -0.9]
+    ];
+    const hits: Array<{ ndcY: number; list: Array<{ n: string; d: number; y: number }> }> = [];
+    for (const [x, y] of ndcPts) {
+      ray.setFromCamera(new THREE.Vector2(x, y), camera);
+      const list = ray
+        .intersectObjects(scene.children, true)
+        .slice(0, 4)
+        .map(o => ({ n: o.object.name || o.object.type, d: +o.distance.toFixed(1), y: +o.point.y.toFixed(2) }));
+      hits.push({ ndcY: y, list });
+    }
+    return {
+      camPos: [camera.position.x, camera.position.y, camera.position.z],
+      camTgt: controls ? [controls.target.x, controls.target.y, controls.target.z] : null,
+      camFov: camera.fov,
+      camAspect: camera.aspect,
+      envScale: plus360LookRoot ? [plus360LookRoot.userData.env.scale.x, plus360LookRoot.userData.env.scale.y, plus360LookRoot.userData.env.scale.z] : null,
+      skyVisible: !!plus360LookRoot?.userData.sky?.visible,
+      skyDrawCount: plus360LookRoot?.userData.sky ? (plus360LookRoot.userData.sky.geometry.getAttribute("position")?.count ?? 0) : 0,
+      hits
+    };
+  }
+
+  function getModelMaterialProbe() {
+    const out: Array<{
+      name: string;
+      type: string;
+      rough: number;
+      metal: number;
+      cc: number;
+      ccRough: number;
+      envI: number;
+      specI: number;
+      envMap: boolean;
+      color: string | null;
+    }> = [];
+    meshes.forEach(root => {
+      root.traverse(obj => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh || !mesh.material) return;
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) {
+          const std = m as THREE.MeshPhysicalMaterial;
+          if (!std.isMeshStandardMaterial && !std.isMeshPhysicalMaterial) continue;
+          out.push({
+            name: mesh.name || mesh.type,
+            type: std.type,
+            rough: +std.roughness.toFixed(3),
+            metal: +std.metalness.toFixed(3),
+            cc: +((std as THREE.MeshPhysicalMaterial).clearcoat ?? 0).toFixed(3),
+            ccRough: +((std as THREE.MeshPhysicalMaterial).clearcoatRoughness ?? 0).toFixed(3),
+            envI: +std.envMapIntensity.toFixed(3),
+            specI: +((std as THREE.MeshPhysicalMaterial).specularIntensity ?? 1).toFixed(3),
+            envMap: !!std.envMap,
+            color: std.color ? "#" + std.color.getHexString() : null
+          });
+        }
+      });
+    });
+    return out.slice(0, 30);
   }
 
   return reactive({
@@ -20794,7 +23789,25 @@ export function useMovieEditor() {
     presentationDisplayPlaying,
     getPresentationModelState,
     getScenePoseDigest,
+    getPoseHashAll,
+    getChapterSyncProbe,
+    getPlaybackTimelineProbe,
     getVisibilityAudit,
+    getChapterParamAudit,
+    getNodeConfigResolve,
+    getChapterFxApplyLog: () => qaFxApplyLog.slice(),
+    getQaFlowLog: () => qaFlowLog.slice(),
+    getCameraTransitionProbe,
+    getSceneLookProbe,
+    getFramePacingProbe,
+    resetFramePacingProbe,
+    getLineOverlayStats,
+    getEditorVisualOwners,
+    setLineVisibilityFilter,
+    getProgramWarmupProbe,
+    getPlus360GarageDebug,
+    getThreeDebug,
+    getModelMaterialProbe,
     isLooping,
     playbackRate,
     playbackRateLabel,
@@ -20911,6 +23924,9 @@ export function useMovieEditor() {
     envMapUrl,
     envMapIsHdr,
     envMapPreview,
+    plus360LookActive,
+    plus360LookBusy,
+    plus360ToggleVisible,
     bgColorVal,
     fogEnabled,
     fogNear,
@@ -20927,7 +23943,9 @@ export function useMovieEditor() {
     gridHeight,
     msaaEnabled,
     antialiasingMode,
+    antialiasStrength,
     ANTIALIASING_MODE_OPTIONS,
+    ANTIALIAS_STRENGTH_OPTIONS,
     maxPixelRatio,
     effectiveRenderPixelRatio,
     targetFps,
@@ -20935,6 +23953,7 @@ export function useMovieEditor() {
     TARGET_FPS_OPTIONS,
     setTargetFps,
     applyAntialiasing,
+    syncRenderPixelRatio,
     camP,
     camT,
     camFov,
@@ -21058,6 +24077,8 @@ export function useMovieEditor() {
     onPivotChange,
     seekTrack,
     jumpToChapter,
+    chapterLastFrameTime,
+    isUserPlaybackPaused,
     startChapterPlayback,
     waitForVideoReady,
     prevCh,
@@ -21157,12 +24178,17 @@ export function useMovieEditor() {
     applyToneMapping,
     applyFog,
     resetSceneSettings,
+    togglePlus360Look,
     applyMatToCurModel,
     syncMaterialUiFromModel,
     applyEnvironmentMapFile,
     clearEnvironmentMap,
     toggleBloom,
     applyAO,
+    setGtaoBlendIntensity,
+    setGtaoEnabled,
+    setAntialiasingMode,
+    setAntialiasStrength,
     toggleColor,
     setPpContrast,
     setPpSaturation,

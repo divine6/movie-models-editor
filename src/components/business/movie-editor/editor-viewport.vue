@@ -37,6 +37,19 @@
 
       <editor-viewport-preview-nav v-if="(editor.isPreviewMode || editor.viewOnly) && editor.presentationNavChapterCount > 1" />
 
+      <!-- Plus360 展厅切换按钮：需求要求默认进入展厅且不展示该按钮（逻辑保留，置 plus360ToggleVisible=false 隐藏） -->
+      <button
+        v-if="editor.plus360ToggleVisible"
+        type="button"
+        class="viewport-look-toggle"
+        :class="{ 'is-active': editor.plus360LookActive }"
+        :disabled="editor.plus360LookBusy"
+        :title="editor.plus360LookActive ? '恢复当前场景环境' : '切换为 Plus360 展厅环境'"
+        @click.stop="editor.togglePlus360Look"
+      >
+        {{ editor.plus360LookBusy ? "加载中" : editor.plus360LookActive ? "当前场景" : "Plus360 展厅" }}
+      </button>
+
       <editor-video-pip v-if="editor.hasVideo && editor.showVideoPip" />
     </div>
 
@@ -57,7 +70,7 @@ const editor = useMovieEditorContext();
 function onViewportDblClick(e: MouseEvent) {
   // 展示/预览：仅双击屏幕切换播放（与触控双击一致）；编辑态不由此切换。
   if (!editor.hasVideo || !(editor.viewOnly || editor.isPreviewMode)) return;
-  if ((e.target as HTMLElement).closest(".pip-group, .viewport-play-hint, .viewport-preview-nav, .progress-area, .chapter-list-panel")) return;
+  if ((e.target as HTMLElement).closest(".pip-group, .viewport-play-hint, .viewport-preview-nav, .progress-area, .chapter-list-panel, .viewport-look-toggle")) return;
   editor.togglePlay();
 }
 </script>

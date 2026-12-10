@@ -58,7 +58,11 @@ export default defineConfig(({ mode }: ConfigEnv): UserConfig => {
       open: viteEnv.VITE_OPEN,
       cors: true,
       // Load proxy configuration from .env.development
-      proxy: createProxy(viteEnv.VITE_PROXY)
+      proxy: createProxy(viteEnv.VITE_PROXY),
+      // QA 脚本 / Playwright 产物目录不参与文件监听：Windows 上监听正在写入的文件会抛 EBUSY 并让 Vite 整个进程崩溃。
+      watch: {
+        ignored: ["**/qa-run/**", "**/.playwright-mcp/**"]
+      }
     },
     plugins: [...createVitePlugins(viteEnv), projectAssetsPlugin(), editorApiRangePlugin()],
     esbuild: {

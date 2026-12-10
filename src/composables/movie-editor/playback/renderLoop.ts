@@ -62,4 +62,4 @@ export function bindVisibilityRenderController(handlers: {
 }
 
 /** Mobile presentation DPR soft cap (runtime only). */
-export const MOBILE_PRESENTATION_DPR_SOFT_CAP = 1.5;
+export const MOBILE_PRESENTATION_DPR_SOFT_CAP = 2;

@@ -440,6 +440,37 @@
   overflow: hidden;
   background: #333333;
 
+  .viewport-look-toggle {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: 8;
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    background: rgba(13, 15, 18, 0.72);
+    color: #e8eaed;
+    font-size: 12px;
+    line-height: 28px;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+
+    &:hover:not(:disabled) {
+      background: rgba(13, 15, 18, 0.9);
+    }
+
+    &.is-active {
+      border-color: rgba(64, 158, 255, 0.7);
+      color: #79bbff;
+    }
+
+    &:disabled {
+      opacity: 0.65;
+      cursor: wait;
+    }
+  }
+
   &-title {
     position: absolute;
     top: 12px;
@@ -534,6 +565,16 @@
   justify-content: space-between;
   padding: 0 20px;
   pointer-events: none;
+
+  @media (max-width: 768px) {
+    /* 用 small viewport 钉住高度，避免 iOS 点按后地址栏收起、50% 中线随容器变高而下移 */
+    inset: auto;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 100svh;
+    max-height: 100%;
+  }
 }
 
 .viewport-preview-nav-btn {
@@ -565,25 +606,26 @@
   }
 
   @media (max-width: 768px) {
-    /* 手机：整侧可点，避免 OrbitControls/小图标点不中 */
+    /* 手机：中部小热区。不用 translateY(-50%)，避免 :hover/:active 把 transform 清掉后按钮下移 */
     position: absolute;
-    top: 12%;
-    bottom: 18%;
-    width: min(28vw, 112px);
-    height: auto;
-    min-height: 120px;
+    top: calc(50% - 36px);
+    bottom: auto;
+    transform: none;
+    width: 48px;
+    height: 72px;
+    min-height: 72px;
 
     &::before {
-      inset: 0;
+      inset: -10px -6px;
     }
 
     &--prev {
-      left: 0;
+      left: 4px;
       right: auto;
     }
 
     &--next {
-      right: 0;
+      right: 4px;
       left: auto;
     }
   }
@@ -594,14 +636,18 @@
     height: 24px;
   }
 
-  &:hover:not(.is-disabled) {
+  &:hover:not(.is-disabled):not(:disabled),
+  &:active:not(.is-disabled):not(:disabled),
+  &:focus,
+  &:focus-visible {
     color: #fff;
     background: transparent;
     box-shadow: none;
-    transform: none;
+    // 不要改 transform：手机端定位不再依赖 translate，但仍禁止被 hover 清掉
   }
 
-  &.is-disabled {
+  &.is-disabled,
+  &:disabled {
     opacity: 0.35;
     cursor: not-allowed;
   }

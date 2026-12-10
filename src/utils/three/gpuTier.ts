@@ -60,10 +60,11 @@ export function detectGpuTierProfile(
   if (coarsePointer) tier = Math.min(tier, 2) as GpuTierLevel;
 
   const maxDprTable: Record<GpuTierLevel, number> = {
-    // 手机：靠 SMAA + 中等 DPR；电脑：可到 2x
+    // 手机：近五年中旗舰（如骁龙 865 / Adreno 650）可稳定 2x；弱档仍 1.5。
+    // 不跟 2.75～3 的设备 DPR 硬扛，避免超采样发热。电脑可到 2x。
     0: coarsePointer ? Math.min(dpr, 1.5) : 1.5,
-    1: coarsePointer ? Math.min(dpr, 1.75) : 2,
-    2: coarsePointer ? Math.min(dpr, 1.85) : 2,
+    1: coarsePointer ? Math.min(dpr, 2) : 2,
+    2: coarsePointer ? Math.min(dpr, 2) : 2,
     3: coarsePointer ? Math.min(dpr, 2) : 2
   };
 
