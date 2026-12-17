@@ -37,3 +37,10 @@ vite.config.ts.timestamp-*.mjs
 scripts/qa-*
 scripts/.qa-*
 scripts/crop-*.ps1
+
+# 本地临时调试文件（不入库）
+.logs/
+e2e/zz-*-tmp.spec.ts
+scripts/_diag_*
+scripts/target-cars.min.js
+playwright.gizmo.config.ts
