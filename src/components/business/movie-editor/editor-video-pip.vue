@@ -85,21 +85,31 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 
 import { useVideoPip } from "@/composables/movie-editor/useVideoPip";
 import { useMovieEditorContext } from "@/composables/useMovieEditorContext";
-import type { SceneAnimationNode } from "@/interface/project";
+import type { SceneAnimationNode, SceneVideoNode } from "@/interface/project";
 import { isCoarsePointerDevice } from "@/utils/device";
 
 const editor = useMovieEditorContext();
 
-/** 当前应读写视频框布局的动画（编辑选中 / 预览播放中的动画） */
-function resolvePipLayoutAnimation(): SceneAnimationNode | null {
-  const id =
+/**
+ * 当前应读写视频框布局的视频节点。
+ * 布局按「视频节点」统一存储：同一视频下的所有动画片段共用同一套视频框尺寸和位置，
+ * 不再按每个动画片段单独保存。
+ */
+function resolvePipLayoutVideo(): SceneVideoNode | null {
+  const active = editor.activeVideoNode;
+  if (active && active.type === "video") return active as SceneVideoNode;
+  const animId =
     (typeof editor.getActiveChapterIdForUi === "function" ? editor.getActiveChapterIdForUi() : null) ||
     editor.selectedChapterId ||
     null;
-  if (!id) return null;
-  const ch = editor.chapters?.find((c: SceneAnimationNode) => c.id === id);
-  return ch && ch.type === "animation" ? ch : null;
+  if (!animId) return null;
+  const ch = editor.chapters?.find((c: SceneAnimationNode) => c.id === animId);
+  if (!ch || ch.type !== "animation" || !ch.parentId) return null;
+  const parent = editor.nodes?.find(n => n.id === ch.parentId);
+  return parent && parent.type === "video" ? (parent as SceneVideoNode) : null;
 }
+
+const activePipVideoId = computed(() => resolvePipLayoutVideo()?.id ?? null);
 
 const { pipGroupRef, pipStyle, pipDragging, pipResizing, placePipToRight, onPipDragStart, onPipResizeStart } =
   useVideoPip({
@@ -107,43 +117,41 @@ const { pipGroupRef, pipStyle, pipDragging, pipResizing, placePipToRight, onPipD
   getViewOnly: () => editor.viewOnly,
   getIsPreviewMode: () => editor.isPreviewMode,
   getHasVideo: () => editor.hasVideo,
-  getActiveAnimationId: () =>
-    (typeof editor.getActiveChapterIdForUi === "function" ? editor.getActiveChapterIdForUi() : null) ||
-    editor.selectedChapterId ||
-    null,
-  getVideoDisplayWidth: () => resolvePipLayoutAnimation()?.videoDisplayWidth || 0,
-  getVideoDisplayWidthRatio: () => resolvePipLayoutAnimation()?.videoDisplayWidthRatio,
-  getVideoDisplayLeft: () => resolvePipLayoutAnimation()?.videoDisplayLeft,
-  getVideoDisplayTop: () => resolvePipLayoutAnimation()?.videoDisplayTop,
-  getVideoDisplayXRatio: () => resolvePipLayoutAnimation()?.videoDisplayXRatio,
-  getVideoDisplayYRatio: () => resolvePipLayoutAnimation()?.videoDisplayYRatio,
-  getVideoDisplayViewportWidth: () => resolvePipLayoutAnimation()?.videoDisplayViewportWidth,
-  getVideoDisplayViewportHeight: () => resolvePipLayoutAnimation()?.videoDisplayViewportHeight,
+  // 按视频节点切换：同一视频内切片段不重新落位，换视频才应用该视频的统一布局
+  getActiveAnimationId: () => activePipVideoId.value,
+  getVideoDisplayWidth: () => resolvePipLayoutVideo()?.videoDisplayWidth || 0,
+  getVideoDisplayWidthRatio: () => resolvePipLayoutVideo()?.videoDisplayWidthRatio,
+  getVideoDisplayLeft: () => resolvePipLayoutVideo()?.videoDisplayLeft,
+  getVideoDisplayTop: () => resolvePipLayoutVideo()?.videoDisplayTop,
+  getVideoDisplayXRatio: () => resolvePipLayoutVideo()?.videoDisplayXRatio,
+  getVideoDisplayYRatio: () => resolvePipLayoutVideo()?.videoDisplayYRatio,
+  getVideoDisplayViewportWidth: () => resolvePipLayoutVideo()?.videoDisplayViewportWidth,
+  getVideoDisplayViewportHeight: () => resolvePipLayoutVideo()?.videoDisplayViewportHeight,
   setVideoDisplayWidth: width => {
-    const anim = resolvePipLayoutAnimation();
-    if (anim) anim.videoDisplayWidth = width;
+    const video = resolvePipLayoutVideo();
+    if (video) video.videoDisplayWidth = width;
   },
   setVideoDisplayWidthRatio: ratio => {
-    const anim = resolvePipLayoutAnimation();
-    if (anim) anim.videoDisplayWidthRatio = ratio;
+    const video = resolvePipLayoutVideo();
+    if (video) video.videoDisplayWidthRatio = ratio;
   },
   setVideoDisplayPosition: (left, top) => {
-    const anim = resolvePipLayoutAnimation();
-    if (!anim) return;
-    anim.videoDisplayLeft = left;
-    anim.videoDisplayTop = top;
+    const video = resolvePipLayoutVideo();
+    if (!video) return;
+    video.videoDisplayLeft = left;
+    video.videoDisplayTop = top;
   },
   setVideoDisplayPositionRatio: (xRatio, yRatio) => {
-    const anim = resolvePipLayoutAnimation();
-    if (!anim) return;
-    anim.videoDisplayXRatio = xRatio;
-    anim.videoDisplayYRatio = yRatio;
+    const video = resolvePipLayoutVideo();
+    if (!video) return;
+    video.videoDisplayXRatio = xRatio;
+    video.videoDisplayYRatio = yRatio;
   },
   setVideoDisplayViewportSize: (width, height) => {
-    const anim = resolvePipLayoutAnimation();
-    if (!anim) return;
-    anim.videoDisplayViewportWidth = width;
-    anim.videoDisplayViewportHeight = height;
+    const video = resolvePipLayoutVideo();
+    if (!video) return;
+    video.videoDisplayViewportWidth = width;
+    video.videoDisplayViewportHeight = height;
   }
 });
 
@@ -291,17 +299,11 @@ watch(
 );
 
 watch(
-  () => [
-    editor.selectedChapterId,
-    editor.selectedNodeId,
-    typeof editor.getActiveChapterIdForUi === "function" ? editor.getActiveChapterIdForUi() : null
-  ],
+  () => activePipVideoId.value,
   (curr, prev) => {
     if (!editor.showVideoPip || !editor.hasVideo) return;
-    const currId = curr?.[2] ?? curr?.[0] ?? null;
-    const prevId = prev?.[2] ?? prev?.[0] ?? null;
-    // 切换动画时按该动画的视频框设置落位；同源未切动画不重复跳
-    if (currId && currId === prevId && curr?.[1] === prev?.[1]) return;
+    if (!curr || curr === prev) return;
+    // 切换视频节点时应用该视频的统一视频框布局；同视频内切片段保持一致不跳动
     applyStoredPipLayout();
   }
 );

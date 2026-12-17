@@ -245,6 +245,39 @@ export function rebuildClipAbsoluteTimes(clips: AnimationClip[]) {
   }
 }
 
+/**
+ * 删除某个片段后，把「删除点之后」的片段整体前移，合上被删片段占用的时间窗。
+ * 不做这一步会留下 [上一段结束, 下一段开始] 的空档：
+ * 播放时既没有片段接管，也不属于任何片段的片段窗，表现为播到一半停住、
+ * 再突然跳到后面的片段（即「删除中间片段后播放错乱」）。
+ * 只移动删除点之后的片段；作者原有的故意留白（间隙）保持相对不变。
+ */
+export function compactClipsAfterRemoval(
+  clips: AnimationClip[],
+  removedIndex: number,
+  removedDuration: number
+): void {
+  if (!clips.length) return;
+  const dur = roundAnimNum(Math.max(0, removedDuration));
+  let prevEnd = 0;
+  for (let i = 0; i < clips.length; i++) {
+    const clip = clips[i];
+    if (i < removedIndex) {
+      prevEnd = Math.max(prevEnd, clip.end ?? prevEnd);
+      continue;
+    }
+    const span = resolveClipWindowAnim(clip);
+    const rawStart = roundAnimNum(Math.max(0, clip.start ?? prevEnd));
+    // 前移被删片段占用的时长；不能越过前一段末尾（否则会与上一段重叠）
+    const start = roundAnimNum(Math.max(prevEnd, rawStart - dur));
+    clip.start = start;
+    clip.pauseTime = roundAnimNum(Math.max(0, start - prevEnd));
+    clip.animTime = span;
+    clip.end = roundAnimNum(start + clip.animTime);
+    prevEnd = clip.end;
+  }
+}
+
 export function getClipsTotalDuration(clips: AnimationClip[]): number {
   if (!clips.length) return 0;
   return Math.max(0, ...clips.map(c => c.end || 0));

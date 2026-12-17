@@ -781,7 +781,14 @@ function upgradeToPhysical(mat: THREE.MeshStandardMaterial, mesh: THREE.Mesh): T
   let phys = mat.userData.__plus360Physical as THREE.MeshPhysicalMaterial | undefined;
   if (!phys || !phys.isMeshPhysicalMaterial) {
     phys = new THREE.MeshPhysicalMaterial();
-    phys.copy(mat);
+    if ((mat as THREE.MeshPhysicalMaterial).isMeshPhysicalMaterial) {
+      phys.copy(mat as THREE.MeshPhysicalMaterial);
+    } else {
+      // MeshPhysicalMaterial.copy 会读取 source.clearcoatNormalScale 等物理材质专有字段，
+      // 传 MeshStandardMaterial（glTF/内置立方体等常规模型）会抛
+      // "Cannot read properties of undefined (reading 'x')"，并让整次场景应用失败。
+      THREE.MeshStandardMaterial.prototype.copy.call(phys, mat);
+    }
     phys.userData = { ...mat.userData };
     mat.userData.__plus360Physical = phys;
   }

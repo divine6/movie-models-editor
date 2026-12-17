@@ -1,7 +1,11 @@
 import { expect, test } from "@playwright/test";
 
 import type { ProjectDetail, SceneAnimationNode, SceneVideoNode } from "../../src/interface/project";
-import { migrateProjectToSceneNodesV2, SCHEMA_VERSION } from "../../src/utils/sceneMigration";
+import {
+  migrateProjectToSceneNodesV2,
+  normalizeVideoPipLayoutToVideoNodes,
+  SCHEMA_VERSION
+} from "../../src/utils/sceneMigration";
 import {
   canDropVideoInTarget,
   findAnimationAtTime,
@@ -219,5 +223,93 @@ test.describe("scene node utils (unit)", () => {
     expect(isGroupNode(g)).toBe(true);
     expect(isVideoNode(v)).toBe(true);
     expect(isAnimationNode(g)).toBe(false);
+  });
+
+  test("normalizes video pip layout onto the video node so all clips share it", () => {
+    const now = new Date().toISOString();
+    const videoId = "v1";
+    const nodes: ProjectDetail["nodes"] = [
+      {
+        id: videoId,
+        projectId: "p",
+        name: "UB-T021: PACK",
+        type: "video",
+        sortOrder: 0,
+        videoSrc: "/v.mp4",
+        videoDuration: 10,
+        videoWidth: 1920,
+        videoHeight: 1080,
+        videoDisplayWidth: 0,
+        createdAt: now,
+        updatedAt: now
+      },
+      {
+        id: "anim1",
+        projectId: "p",
+        name: "片段1",
+        type: "animation",
+        parentId: videoId,
+        sortOrder: 0,
+        subtitle: "",
+        startTime: 0,
+        endTime: 5,
+        color: "#409eff",
+        camera: { ...DEFAULT_CAMERA },
+        modelConfigs: {},
+        videoDisplayWidth: 420,
+        videoDisplayWidthRatio: 0.3,
+        videoDisplayLeft: 100,
+        videoDisplayTop: 20,
+        videoDisplayXRatio: 0.5,
+        videoDisplayYRatio: 0.25,
+        videoDisplayViewportWidth: 1400,
+        videoDisplayViewportHeight: 900,
+        createdAt: now,
+        updatedAt: now
+      } satisfies SceneAnimationNode,
+      {
+        id: "anim2",
+        projectId: "p",
+        name: "片段2",
+        type: "animation",
+        parentId: videoId,
+        sortOrder: 1,
+        subtitle: "",
+        startTime: 5,
+        endTime: 10,
+        color: "#409eff",
+        camera: { ...DEFAULT_CAMERA },
+        modelConfigs: {},
+        videoDisplayWidth: 300,
+        createdAt: now,
+        updatedAt: now
+      } satisfies SceneAnimationNode
+    ];
+
+    normalizeVideoPipLayoutToVideoNodes(nodes);
+    const video = getVideoNodes(nodes)[0];
+    expect(video.videoDisplayWidth).toBe(420);
+    expect(video.videoDisplayWidthRatio).toBe(0.3);
+    expect(video.videoDisplayLeft).toBe(100);
+    expect(video.videoDisplayTop).toBe(20);
+    expect(video.videoDisplayXRatio).toBe(0.5);
+    expect(video.videoDisplayYRatio).toBe(0.25);
+    expect(video.videoDisplayViewportWidth).toBe(1400);
+    expect(video.videoDisplayViewportHeight).toBe(900);
+    for (const anim of getAnimationNodes(nodes)) {
+      expect(anim.videoDisplayWidth).toBeUndefined();
+      expect(anim.videoDisplayWidthRatio).toBeUndefined();
+      expect(anim.videoDisplayLeft).toBeUndefined();
+      expect(anim.videoDisplayTop).toBeUndefined();
+      expect(anim.videoDisplayXRatio).toBeUndefined();
+      expect(anim.videoDisplayYRatio).toBeUndefined();
+    }
+
+    // 视频节点已有布局时以视频节点为准，不被动画上的旧数据覆盖
+    video.videoDisplayWidth = 512;
+    (getAnimationNodes(nodes)[1] as SceneAnimationNode).videoDisplayWidth = 999;
+    normalizeVideoPipLayoutToVideoNodes(nodes);
+    expect(video.videoDisplayWidth).toBe(512);
+    expect((getAnimationNodes(nodes)[1] as SceneAnimationNode).videoDisplayWidth).toBeUndefined();
   });
 });

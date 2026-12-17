@@ -228,6 +228,10 @@ if (import.meta.env.DEV) {
       (editor as { setLineVisibilityFilter?: (m: string) => number }).setLineVisibilityFilter?.(mode) ?? -1,
     getProgramWarmupProbe: () => editor.getProgramWarmupProbe?.() ?? null,
     getThreeDebug: () => editor.getThreeDebug?.() ?? null,
+    getViewportPickPoints: () => (editor as any).getViewportPickPoints?.() ?? [],
+    getClipTargetDebug: () => (editor as any).getClipTargetDebug?.() ?? null,
+    getTransformGizmoProbe: () =>
+      (editor as { getTransformGizmoProbe?: () => unknown }).getTransformGizmoProbe?.() ?? null,
     getModelMaterialProbe: () => editor.getModelMaterialProbe?.() ?? null,
     getCamDebug: () => ({
       pos: [...(editor.camP ?? [])],

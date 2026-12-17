@@ -1048,6 +1048,22 @@
     font-variant-numeric: tabular-nums;
     letter-spacing: 0.02em;
   }
+
+  // 编辑页上一章 / 下一章：与播放键同尺寸，首末章禁用
+  &--step {
+    width: 24px;
+
+    &:disabled {
+      cursor: default;
+      opacity: 0.4;
+
+      &:hover {
+        background: var(--fill-color-2);
+        border-color: var(--border-color-2);
+        color: var(--text-color-2);
+      }
+    }
+  }
 }
 
 .progress-time {

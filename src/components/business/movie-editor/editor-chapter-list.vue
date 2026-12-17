@@ -13,7 +13,7 @@
 
     <div v-if="isPresentationTree && !editor.viewOnly" class="chapter-preview-backdrop" @click="hideChapterDrawer()" />
 
-    <div class="chapter-panel-body">
+    <div ref="panelBodyRef" class="chapter-panel-body">
       <template v-if="isPresentationTree">
         <editor-chapter-preview-drawer
           :view-only="editor.viewOnly"
@@ -34,8 +34,25 @@
           />
         </div>
 
-        <div v-if="selectedAnimationNode" class="chapter-panel-detail">
-          <div class="chapter-detail-head">
+        <div
+          v-if="selectedAnimationNode || selectedVideoNode || selectedGroupNode"
+          class="chapter-detail-resize-handle"
+          :class="{ 'is-dragging': isDetailResizing }"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="拖动调整信息面板高度"
+          title="拖动调整高度，双击恢复默认"
+          @pointerdown="startDetailResize"
+          @dblclick="resetDetailHeight"
+        />
+
+        <div
+          v-if="selectedAnimationNode"
+          ref="detailPanelRef"
+          class="chapter-panel-detail"
+          :style="detailPanelStyle"
+        >
+          <div class="chapter-detail-head" @pointerdown="startDetailResize">
             <span>动画信息</span>
             <span class="chapter-detail-sub">{{ selectedAnimationNode.name || "未命名动画" }}</span>
           </div>
@@ -45,8 +62,13 @@
           </div>
         </div>
 
-        <div v-else-if="selectedVideoNode" class="chapter-panel-detail">
-          <div class="chapter-detail-head">
+        <div
+          v-else-if="selectedVideoNode"
+          ref="detailPanelRef"
+          class="chapter-panel-detail"
+          :style="detailPanelStyle"
+        >
+          <div class="chapter-detail-head" @pointerdown="startDetailResize">
             <span>视频信息</span>
             <span class="chapter-detail-sub">{{ selectedVideoNode.name || "未命名视频" }}</span>
           </div>
@@ -64,8 +86,13 @@
           </div>
         </div>
 
-        <div v-else-if="selectedGroupNode" class="chapter-panel-detail">
-          <div class="chapter-detail-head">
+        <div
+          v-else-if="selectedGroupNode"
+          ref="detailPanelRef"
+          class="chapter-panel-detail"
+          :style="detailPanelStyle"
+        >
+          <div class="chapter-detail-head" @pointerdown="startDetailResize">
             <span>分组信息</span>
             <span class="chapter-detail-sub">{{ selectedGroupNode.name || "未命名分组" }}</span>
           </div>
@@ -122,6 +149,99 @@ const selectedAnimationNode = computed(() =>
 const selectedVideoNode = computed(() => (selectedNode.value?.type === "video" ? selectedNode.value : null));
 const selectedGroupNode = computed(() => (selectedNode.value?.type === "group" ? selectedNode.value : null));
 
+// 动画信息等详情面板高度拖拽：默认占一半；向下最多缩回默认高度，向上最多可扩展到默认的两倍（占满面板）
+const panelBodyRef = ref<HTMLElement | null>(null);
+const detailPanelRef = ref<HTMLElement | null>(null);
+const detailHeightPx = ref<number | null>(null);
+const isDetailResizing = ref(false);
+let detailResizeState: {
+  startY: number;
+  startHeight: number;
+  minHeight: number;
+  maxHeight: number;
+} | null = null;
+let panelBodyObserver: ResizeObserver | null = null;
+
+const getDetailResizeLimits = () => {
+  const bodyEl = panelBodyRef.value;
+  if (!bodyEl) return null;
+  const handleEl = bodyEl.querySelector<HTMLElement>(".chapter-detail-resize-handle");
+  const handleHeight = handleEl?.offsetHeight ?? 0;
+  const available = Math.max(0, bodyEl.clientHeight - handleHeight);
+  // 默认详情与节点树各占一半，当前高度即最小高度；最大为两倍默认高度
+  const baseHeight = available / 2;
+  return { minHeight: baseHeight, maxHeight: available };
+};
+
+const clampDetailHeightToBounds = () => {
+  if (detailHeightPx.value == null) return;
+  const limits = getDetailResizeLimits();
+  if (!limits) return;
+  detailHeightPx.value = Math.round(
+    Math.min(Math.max(detailHeightPx.value, limits.minHeight), limits.maxHeight)
+  );
+};
+
+const detailPanelStyle = computed<Record<string, string> | undefined>(() => {
+  if (detailHeightPx.value == null) return undefined;
+  return {
+    flex: "0 0 auto",
+    height: `${detailHeightPx.value}px`
+  };
+});
+
+const onDetailResizeMove = (e: PointerEvent) => {
+  if (!detailResizeState) return;
+  const deltaY = detailResizeState.startY - e.clientY;
+  const nextHeight = detailResizeState.startHeight + deltaY;
+  detailHeightPx.value = Math.round(
+    Math.min(Math.max(nextHeight, detailResizeState.minHeight), detailResizeState.maxHeight)
+  );
+};
+
+const stopDetailResize = () => {
+  detailResizeState = null;
+  if (!isDetailResizing.value) return;
+  isDetailResizing.value = false;
+  if (typeof window !== "undefined") {
+    window.removeEventListener("pointermove", onDetailResizeMove);
+    window.removeEventListener("pointerup", stopDetailResize);
+    window.removeEventListener("pointercancel", stopDetailResize);
+  }
+  if (typeof document !== "undefined") {
+    document.body.style.userSelect = "";
+    document.body.style.cursor = "";
+  }
+};
+
+const startDetailResize = (e: PointerEvent) => {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  const detailEl = detailPanelRef.value;
+  const limits = getDetailResizeLimits();
+  if (!detailEl || !limits) return;
+  e.preventDefault();
+  detailResizeState = {
+    startY: e.clientY,
+    startHeight: detailEl.getBoundingClientRect().height,
+    minHeight: limits.minHeight,
+    maxHeight: limits.maxHeight
+  };
+  isDetailResizing.value = true;
+  if (typeof window !== "undefined") {
+    window.addEventListener("pointermove", onDetailResizeMove);
+    window.addEventListener("pointerup", stopDetailResize);
+    window.addEventListener("pointercancel", stopDetailResize);
+  }
+  if (typeof document !== "undefined") {
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "ns-resize";
+  }
+};
+
+const resetDetailHeight = () => {
+  detailHeightPx.value = null;
+};
+
 const onPreviewChapterPlay = (chapter: Chapter) => {
   // 统一走 jump/seek，避免 startChapterPlayback 把切章堵在 yield/加载上
   editor.jumpToChapter(chapter);
@@ -151,12 +271,21 @@ onMounted(() => {
   if (typeof window !== "undefined") {
     window.addEventListener("resize", updateScreenState);
   }
+  if (typeof ResizeObserver !== "undefined" && panelBodyRef.value) {
+    panelBodyObserver = new ResizeObserver(() => {
+      clampDetailHeightToBounds();
+    });
+    panelBodyObserver.observe(panelBodyRef.value);
+  }
 });
 
 onUnmounted(() => {
+  stopDetailResize();
   if (typeof window !== "undefined") {
     window.removeEventListener("resize", updateScreenState);
   }
+  panelBodyObserver?.disconnect();
+  panelBodyObserver = null;
 });
 
 </script>

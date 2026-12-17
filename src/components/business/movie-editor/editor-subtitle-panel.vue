@@ -1,9 +1,12 @@
 <template>
-  <div class="subtitle-editor-panel">
+  <div class="subtitle-editor-panel" :class="{ 'is-readonly': !subtitleEditable }">
     <div class="subtitle-form-card">
       <div class="subtitle-form-title">
         {{ editingId ? $t("OpWeb.Editor.EditSubtitle", "编辑字幕") : $t("OpWeb.Editor.AddSubtitle", "添加字幕") }}
       </div>
+      <p v-if="!subtitleEditable" class="subtitle-readonly-tip">
+        {{ $t("OpWeb.Editor.SubtitleNeedAnimation", "请先在左侧选择动画组件，再编辑对应字幕") }}
+      </p>
 
       <div class="subtitle-form-row subtitle-form-row--2">
         <div class="subtitle-form-field">
@@ -15,6 +18,7 @@
             :step="1"
             :precision="0"
             :controls="false"
+            :disabled="!subtitleEditable"
             size="small"
           />
         </div>
@@ -27,6 +31,7 @@
             :step="1"
             :precision="0"
             :controls="false"
+            :disabled="!subtitleEditable"
             size="small"
           />
         </div>
@@ -40,6 +45,7 @@
           :rows="2"
           resize="none"
           size="small"
+          :disabled="!subtitleEditable"
           :maxlength="SUBTITLE_TEXT_MAX_LENGTH"
           show-word-limit
           :placeholder="$t('OpWeb.Editor.SubtitlePlaceholder', '输入字幕文本内容...')"
@@ -49,15 +55,26 @@
       <div class="subtitle-form-row subtitle-form-row--2 subtitle-form-row--colors">
         <div class="subtitle-form-field subtitle-form-field--color">
           <label class="subtitle-field-label">{{ $t("OpWeb.Editor.SubtitleColor", "文字颜色") }}</label>
-          <el-color-picker v-model="subForm.color" size="small" />
+          <el-color-picker v-model="subForm.color" :disabled="!subtitleEditable" size="small" />
         </div>
         <div class="subtitle-form-field subtitle-form-field--color">
           <label class="subtitle-field-label">{{ $t("OpWeb.Editor.SubtitleBgColor", "背景颜色") }}</label>
-          <el-color-picker v-model="subForm.backgroundColor" size="small" show-alpha />
+          <el-color-picker
+            v-model="subForm.backgroundColor"
+            :disabled="!subtitleEditable"
+            size="small"
+            show-alpha
+          />
         </div>
       </div>
 
-      <el-button class="subtitle-submit-btn" type="primary" size="small" @click="handleSubmit">
+      <el-button
+        class="subtitle-submit-btn"
+        type="primary"
+        size="small"
+        :disabled="!subtitleEditable"
+        @click="handleSubmit"
+      >
         {{ editingId ? $t("OpWeb.Common.Confirm", "确认修改") : "＋ " + $t("OpWeb.Editor.AddSubtitle", "添加字幕") }}
       </el-button>
     </div>
@@ -82,7 +99,7 @@
           v-for="s in scopedSubtitles"
           :key="s.id"
           class="subtitle-item"
-          :class="{ 'is-editing': editingId === s.id }"
+          :class="{ 'is-editing': subtitleEditable && editingId === s.id, 'is-readonly': !subtitleEditable }"
           @click="handleEdit(s)"
         >
           <div class="subtitle-item-main">
@@ -90,7 +107,6 @@
             <p
               class="subtitle-item-text"
               :style="{
-                color: s.color,
                 backgroundColor: s.backgroundColor ?? SUBTITLE_DEFAULT_BACKGROUND
               }"
             >
@@ -98,7 +114,12 @@
             </p>
           </div>
           <el-tooltip :content="$t('OpWeb.Common.Delete', '删除')" placement="top">
-            <button class="subtitle-item-del" type="button" @click.stop="editor.delSub(s)">
+            <button
+              class="subtitle-item-del"
+              type="button"
+              :disabled="!subtitleEditable"
+              @click.stop="handleDelete(s)"
+            >
               <el-icon><Delete /></el-icon>
             </button>
           </el-tooltip>
@@ -118,6 +139,7 @@ import { type Subtitle, SUBTITLE_DEFAULT_BACKGROUND, SUBTITLE_TEXT_MAX_LENGTH } 
 
 const editor = useMovieEditorContext();
 const scopedSubtitles = computed(() => editor.chapterSubtitles);
+const subtitleEditable = computed(() => editor.subtitleEditable);
 const $t = useTranslate();
 const editingId = ref<string | null>(null);
 
@@ -129,6 +151,14 @@ const subForm = reactive({
   backgroundColor: editor.subForm.backgroundColor
 });
 
+const copyEditorFormToLocal = () => {
+  subForm.startTime = editor.subForm.startTime;
+  subForm.endTime = editor.subForm.endTime;
+  subForm.text = editor.subForm.text;
+  subForm.color = editor.subForm.color;
+  subForm.backgroundColor = editor.subForm.backgroundColor;
+};
+
 const syncToEditor = () => {
   editor.subForm.startTime = subForm.startTime;
   editor.subForm.endTime = subForm.endTime;
@@ -139,17 +169,15 @@ const syncToEditor = () => {
 };
 
 const handleSubmit = () => {
+  if (!subtitleEditable.value) return;
   syncToEditor();
   editor.addOrUpdateSub();
-  subForm.startTime = editor.subForm.startTime;
-  subForm.endTime = editor.subForm.endTime;
-  subForm.text = editor.subForm.text;
-  subForm.color = editor.subForm.color;
-  subForm.backgroundColor = editor.subForm.backgroundColor;
+  copyEditorFormToLocal();
   editingId.value = null;
 };
 
 const handleEdit = (s: Subtitle) => {
+  if (!subtitleEditable.value) return;
   editingId.value = s.id;
   subForm.startTime = s.startTime;
   subForm.endTime = s.endTime;
@@ -158,6 +186,26 @@ const handleEdit = (s: Subtitle) => {
   subForm.backgroundColor = s.backgroundColor ?? SUBTITLE_DEFAULT_BACKGROUND;
   editor.editSub(s);
 };
+
+const handleDelete = (s: Subtitle) => {
+  if (!subtitleEditable.value) return;
+  if (editingId.value === s.id) {
+    editingId.value = null;
+    editor.resetSubtitleEditing();
+    copyEditorFormToLocal();
+  }
+  editor.delSub(s);
+};
+
+// 切换节点（视频 / 动画）时清空字幕编辑状态，避免把上一条字幕的修改误提交到其它节点
+watch(
+  () => editor.selectedNodeId,
+  () => {
+    editingId.value = null;
+    editor.resetSubtitleEditing();
+    copyEditorFormToLocal();
+  }
+);
 
 watch(subForm, syncToEditor, { deep: true });
 </script>

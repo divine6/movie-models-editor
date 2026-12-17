@@ -1,12 +1,79 @@
 import type { Chapter, ProjectDetail, SceneAnimationNode, SceneNode, SceneVideoNode, Subtitle } from "@/interface/project";
 import { CHAPTER_TAG_COLOR, DEFAULT_CAMERA } from "@/utils/three/constants";
 
-import { getAnimationNodes, getVideoNodes } from "./sceneNodeTree";
+import { getAnimationNodes, getVideoAnimations, getVideoNodes } from "./sceneNodeTree";
 
 const SCHEMA_VERSION = 2;
 
+type VideoPipLayoutLike = {
+  videoDisplayWidth?: number;
+  videoDisplayWidthRatio?: number;
+  videoDisplayLeft?: number;
+  videoDisplayTop?: number;
+  videoDisplayXRatio?: number;
+  videoDisplayYRatio?: number;
+  videoDisplayViewportWidth?: number;
+  videoDisplayViewportHeight?: number;
+};
+
+const VIDEO_PIP_LAYOUT_FIELDS: Array<keyof VideoPipLayoutLike> = [
+  "videoDisplayWidth",
+  "videoDisplayWidthRatio",
+  "videoDisplayLeft",
+  "videoDisplayTop",
+  "videoDisplayXRatio",
+  "videoDisplayYRatio",
+  "videoDisplayViewportWidth",
+  "videoDisplayViewportHeight"
+];
+
+function hasStoredPipLayout(node: VideoPipLayoutLike | null | undefined): boolean {
+  if (!node) return false;
+  if (typeof node.videoDisplayWidth === "number" && node.videoDisplayWidth > 0) return true;
+  if (
+    typeof node.videoDisplayWidthRatio === "number" &&
+    Number.isFinite(node.videoDisplayWidthRatio) &&
+    node.videoDisplayWidthRatio > 0
+  ) {
+    return true;
+  }
+  if (Number.isFinite(node.videoDisplayXRatio) && Number.isFinite(node.videoDisplayYRatio)) return true;
+  if (Number.isFinite(node.videoDisplayLeft) && Number.isFinite(node.videoDisplayTop)) return true;
+  return false;
+}
+
+/**
+ * 视频框布局统一挂在 video 节点上：同一视频下的所有动画片段共用同一套尺寸和位置。
+ * 旧数据里若布局落在动画节点上，迁移时提升到所属 video 节点并清理动画上的冗余字段。
+ */
+export function normalizeVideoPipLayoutToVideoNodes(nodes: SceneNode[]) {
+  if (!Array.isArray(nodes) || !nodes.length) return;
+  for (const video of getVideoNodes(nodes)) {
+    const animations = getVideoAnimations(nodes, video.id);
+    if (!hasStoredPipLayout(video)) {
+      const source = animations.find(anim => hasStoredPipLayout(anim));
+      if (source) {
+        const sourceLayout = source as VideoPipLayoutLike;
+        const targetLayout = video as VideoPipLayoutLike;
+        for (const field of VIDEO_PIP_LAYOUT_FIELDS) {
+          const value = sourceLayout[field];
+          if (typeof value === "number" && Number.isFinite(value)) {
+            (targetLayout as Record<string, unknown>)[field] = value;
+          }
+        }
+      }
+    }
+    for (const anim of animations) {
+      const animLayout = anim as VideoPipLayoutLike;
+      for (const field of VIDEO_PIP_LAYOUT_FIELDS) {
+        delete animLayout[field];
+      }
+    }
+  }
+}
+
 function legacyChapterToAnimation(ch: Chapter, videoId: string, sortOrder: number): SceneAnimationNode {
-  return {
+  const animation: SceneAnimationNode = {
     id: ch.id,
     projectId: ch.projectId,
     name: ch.name,
@@ -28,6 +95,15 @@ function legacyChapterToAnimation(ch: Chapter, videoId: string, sortOrder: numbe
     createdAt: ch.createdAt,
     updatedAt: ch.updatedAt
   };
+  // 旧版视频框布局可能挂在 chapter 上，保留给 normalizeVideoPipLayoutToVideoNodes 提升到 video 节点
+  const legacyLayout = ch as VideoPipLayoutLike;
+  for (const field of VIDEO_PIP_LAYOUT_FIELDS) {
+    const value = legacyLayout[field];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      (animation as VideoPipLayoutLike)[field] = value;
+    }
+  }
+  return animation;
 }
 
 /**
@@ -70,6 +146,7 @@ export function migrateProjectToSceneNodesV2(project: ProjectDetail): ProjectDet
   for (const ch of childChapters) {
     nodes.push(legacyChapterToAnimation(ch, videoId, sortOrder++));
   }
+  normalizeVideoPipLayoutToVideoNodes(nodes);
 
   const subtitles: Subtitle[] = (project.subtitles || []).map(sub => ({
     ...sub,

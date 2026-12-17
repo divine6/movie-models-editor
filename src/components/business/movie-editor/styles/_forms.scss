@@ -247,12 +247,50 @@
   }
 
   .chapter-panel-detail {
-    flex: 1;
+    flex: 1 1 0%;
     min-height: 0;
     display: flex;
     flex-direction: column;
     background: var(--fill-color-1);
     overflow: hidden;
+  }
+
+  .chapter-detail-resize-handle {
+    flex-shrink: 0;
+    height: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    background: var(--fill-color-1);
+    border-top: 1px solid var(--border-color-2);
+    border-bottom: 1px solid var(--border-color-2);
+    cursor: ns-resize;
+    touch-action: none;
+    transition:
+      background-color 0.15s ease,
+      border-color 0.15s ease;
+
+    &::before {
+      content: "";
+      width: 28px;
+      height: 2px;
+      border-radius: 1px;
+      background: var(--border-color-3);
+      opacity: 0.85;
+      transition: background-color 0.15s ease;
+    }
+
+    &:hover,
+    &.is-dragging {
+      background: var(--primary-color-1);
+      border-color: var(--primary-color-6);
+
+      &::before {
+        background: var(--primary-color-6);
+        opacity: 1;
+      }
+    }
   }
 
   .chapter-detail-body-scroll {
@@ -275,6 +313,9 @@
     color: var(--text-color-1);
     background: #fff;
     border-bottom: 1px solid var(--border-color-2);
+    cursor: ns-resize;
+    touch-action: none;
+    user-select: none;
   }
 
   .chapter-detail-sub {
@@ -991,6 +1032,7 @@
     line-height: 1.45;
     word-break: break-word;
     overflow-wrap: break-word;
+    color: #fff;
     padding: 4px 6px;
     border-radius: 3px;
     display: -webkit-box;
@@ -1032,6 +1074,28 @@
   &.is-editing .subtitle-item-del,
   &:focus-within .subtitle-item-del {
     opacity: 1;
+  }
+
+  &.is-readonly {
+    cursor: default;
+  }
+}
+
+.subtitle-readonly-tip {
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-color-3);
+  background: rgb(255 255 255 / 4%);
+  border: 1px solid rgb(255 255 255 / 7%);
+}
+
+.subtitle-editor-panel.is-readonly {
+  .subtitle-item-del {
+    opacity: 0;
+    pointer-events: none;
   }
 }
 

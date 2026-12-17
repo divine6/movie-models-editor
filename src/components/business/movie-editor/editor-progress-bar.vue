@@ -29,6 +29,32 @@
     </div>
     <div class="progress-meta">
       <div class="progress-meta-left">
+        <template v-if="showChapterStep">
+          <button
+            class="progress-ctrl-btn progress-ctrl-btn--step"
+            type="button"
+            title="上一章"
+            aria-label="上一章"
+            :disabled="!canStepPrev"
+            @click.stop="editor.prevCh"
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" class="progress-ctrl-btn__icon" aria-hidden="true">
+              <path fill="currentColor" d="M7.6 2.2a.5.5 0 0 0-.8-.4L3.1 5.6a.55.55 0 0 0 0 .8l3.7 3.8a.5.5 0 0 0 .8-.4z" />
+            </svg>
+          </button>
+          <button
+            class="progress-ctrl-btn progress-ctrl-btn--step"
+            type="button"
+            title="下一章"
+            aria-label="下一章"
+            :disabled="!canStepNext"
+            @click.stop="editor.nextCh"
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" class="progress-ctrl-btn__icon" aria-hidden="true">
+              <path fill="currentColor" d="M4.4 2.2a.5.5 0 0 1 .8-.4l3.7 3.8a.55.55 0 0 1 0 .8L5.2 10.2a.5.5 0 0 1-.8-.4z" />
+            </svg>
+          </button>
+        </template>
         <button class="progress-ctrl-btn" type="button" :title="timelinePlaying ? '暂停' : '播放'" @click.stop="editor.togglePlay">
           <svg
             v-if="timelinePlaying"
@@ -114,6 +140,26 @@ const displayDuration = computed(() =>
 );
 
 const progressSegments = computed(() => editor.timelineChapters);
+// 编辑页专属：预览/展示页有自己的左右键，不能同时出现「双套」
+const showChapterStep = computed(() => !editor.viewOnly && !editor.isPreviewMode);
+const chapterStepIdx = computed(() => {
+  void editor.currentTime;
+  void editor.selectedChapterId;
+  void editor.playbackUiRevision;
+  return editor.currentChapterIdx;
+});
+const canStepPrev = computed(() => {
+  if (!showChapterStep.value) return false;
+  if (chapterStepIdx.value < 0) return editor.timelineChapters.length > 0;
+  return chapterStepIdx.value > 0;
+});
+const canStepNext = computed(() => {
+  if (!showChapterStep.value) return false;
+  const len = editor.timelineChapters.length;
+  if (len === 0) return false;
+  if (chapterStepIdx.value < 0) return true;
+  return chapterStepIdx.value < len - 1;
+});
 const trailPct = computed(() => {
   const dur = displayDuration.value;
   if (!dur || dur <= 0) return 0;

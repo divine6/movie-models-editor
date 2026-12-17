@@ -5,7 +5,7 @@
       :class="{
         selected: isPrimarySelected,
         'multi-selected': isMultiSelected,
-        hovered: editor.isModelNodeHovered(node.modelId, node.id),
+        hovered: isHovered,
         'is-mesh': node.objectType === 'mesh',
         'is-bone': node.objectType === 'bone'
       }"
@@ -43,7 +43,7 @@
         选中
       </span>
       <span
-        v-else-if="!unref(editor.activeAnimClipId) && editor.modelNodeHasEdits(node.modelId, node.id)"
+        v-else-if="hasNodeEdits"
         class="edited-badge is-soft"
         title="该节点在当前选中动画下已编辑过"
       >
@@ -109,6 +109,15 @@ const inActiveClip = computed(() => {
   unref(editor.activeClipEditedKeySet);
   if (!unref(editor.activeAnimClipId)) return false;
   return editor.isClipTargetInClip(props.node.modelId, props.node.id);
+});
+
+// 悬停/选中状态变化极其频繁：放进 computed 后，只有结果真正变化的节点才重渲染。
+// 直接在模板里读全局 hoverModelId/selModelId 会让任意模型 hover/点选把整棵模型树全量重渲染
+// （几百个节点时单次点击可卡 100ms+，坐标轴要等整树补完才切过去）。
+const isHovered = computed(() => editor.isModelNodeHovered(props.node.modelId, props.node.id));
+const hasNodeEdits = computed(() => {
+  if (unref(editor.activeAnimClipId)) return false;
+  return editor.modelNodeHasEdits(props.node.modelId, props.node.id);
 });
 
 const typeIcon = computed(() => {

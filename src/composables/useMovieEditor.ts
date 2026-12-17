@@ -13,6 +13,7 @@ import {
 import { ElMessageBox } from "element-plus";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { TransformControls } from "three/addons/controls/TransformControls.js";
 import { DRACOLoader } from "three/addons/loaders/DRACOLoader.js";
 import { dracoDecoderPath } from "@/utils/projectAssets";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -100,6 +101,7 @@ import {
   cloneCameraConfig,
   cameraConfigsNearlyEqual,
   clipTargetKey,
+  compactClipsAfterRemoval,
   createAnimationClip,
   createEmptyClipTarget,
   DEFAULT_CLIP_ANIM_TIME,
@@ -162,7 +164,11 @@ import { exportPlayer } from "@/composables/usePlayerExport";
 import { resumeProjectPersist, suspendProjectPersist } from "@/utils/projectPersist";
 import { createSceneNodeEditorApi } from "@/composables/movie-editor/sceneNodeEditorApi";
 import { getDescendantChapterIds } from "@/utils/chapterTree";
-import { ensureProjectNodes, SCHEMA_VERSION } from "@/utils/sceneMigration";
+import {
+  ensureProjectNodes,
+  normalizeVideoPipLayoutToVideoNodes,
+  SCHEMA_VERSION
+} from "@/utils/sceneMigration";
 import {
   flattenSceneNodeTree,
   getAnimationNodes,
@@ -354,6 +360,11 @@ export function useMovieEditor() {
   /** 轻量脏标记：禁止在模板 computed 中深拷贝/序列化完整场景。 */
   const sceneDraftRevision = ref(0);
   const sceneSavedRevision = ref(0);
+  /** 三维编辑坐标轴控件：当前操作模式（移动/旋转）与坐标系 */
+  const transformGizmoMode = ref<"translate" | "rotate">("translate");
+  const transformGizmoSpace = ref<"world" | "local">("world");
+  const transformGizmoVisible = ref(false);
+  const transformGizmoDragging = ref(false);
   let lastSavedSceneSettingsSig = "";
   let sceneDirtySuspendCount = 0;
   let clipUiSyncing = false;
@@ -478,6 +489,22 @@ export function useMovieEditor() {
     target: [number, number, number];
     fov: number;
   } | null = null;
+  /**
+   * 播放中手动切章/拖进度条落到片段中段时的运镜锚点。
+   * 自然播放时片段运镜进度按 (elapsed - clip.start) / transDur 采样；
+   * 手动跳到中段会让进度直接 ≥1，镜头一帧瞬移。这里改用「从切点开始计时」，
+   * 用快出缓停曲线在短时间内把镜头平滑带到目标机位，切章体感「立刻响应」而不是原地等。
+   */
+  let clipCameraTransitionAnchor: {
+    clipId: string;
+    startElapsed: number;
+    duration: number;
+  } | null = null;
+  /**
+   * 手动切章运镜时长上限（秒）：片段作者时长常为 1.5s easeInOut，前 0.3s 几乎不动，
+   * 看起来像「顿一下才切过去」；手动切换改为短时 easeOut 过渡，首帧即明显朝目标移动。
+   */
+  const PLAYBACK_CUT_CAMERA_MAX_SEC = 0.4;
   /** 大体量轮廓/线框异步重建令牌 */
   let visualRebuildGeneration = 0;
   const pendingVisualRebuildOwners = new Map<string, number>();
@@ -531,6 +558,8 @@ export function useMovieEditor() {
   let seekGeneration = 0;
   let chapterNavGeneration = 0;
   let lastSyncedModelFormChapterId: string | null = null;
+  /** 最近一次已同步表单/网格的选中签名；避免点击选中后 watcher 再把整章状态重刷一遍 */
+  let lastSelectionFormSyncKey = "";
   let videoChapterSyncPaused = false;
   /** seek 锁上锁时间：用于播放中残留锁的自愈，避免进度条/动画永久卡住 */
   let videoChapterSyncPausedAt = 0;
@@ -563,6 +592,8 @@ export function useMovieEditor() {
   stableTicks: number;
   lastCatchUpAt: number;
   } | null = null;
+  /** 切章后临时微调 video.playbackRate 让视频追上墙钟（不降 3D 时钟速度）；停止/交接时必须还原 */
+  let playThroughCatchUpRateActive = false;
   /** 播放切章后短时间禁止整树 rebuildOutline（否则主线程卡 1–2s，动画要等 seek 才动） */
   let skipHeavyMeshResyncUntil = 0;
   let lastPresentationAutoSwitchChapterId: string | null = null;
@@ -972,7 +1003,14 @@ export function useMovieEditor() {
             node.videoDuration,
             node.videoWidth,
             node.videoHeight,
-            node.videoDisplayWidth
+            node.videoDisplayWidth,
+            node.videoDisplayWidthRatio ?? null,
+            node.videoDisplayLeft ?? null,
+            node.videoDisplayTop ?? null,
+            node.videoDisplayXRatio ?? null,
+            node.videoDisplayYRatio ?? null,
+            node.videoDisplayViewportWidth ?? null,
+            node.videoDisplayViewportHeight ?? null
           ];
         }
         if (node.type === "animation") {
@@ -1039,6 +1077,12 @@ export function useMovieEditor() {
     const parentId = selectedNodeId.value || selectedChapterId.value || activeVideoId.value;
     if (!parentId) return [];
     return sortedSubtitles.value.filter(s => s.parentNodeId === parentId);
+  });
+  /** 仅选中动画组件时允许编辑字幕；视频/分组节点只读 */
+  const subtitleEditable = computed(() => {
+    if (viewOnly.value || isPreviewMode.value) return false;
+    const node = selectedNodeId.value ? getNodeById(nodes.value, selectedNodeId.value) : null;
+    return !!node && isAnimationNode(node);
   });
 
   // ── Three.js ──
@@ -1147,6 +1191,34 @@ export function useMovieEditor() {
   let viewportResizeObserver: ResizeObserver | null = null;
   let viewportResizeRaf = 0;
 
+  // ── 三维编辑坐标轴控件（TransformControls） ──
+  let transformControls: TransformControls | null = null;
+  let transformControlHelper: THREE.Object3D | null = null;
+  let transformControlObject: THREE.Object3D | null = null;
+  /** 局部空间坐标轴挂载代理：位置放在模型 mesh 包围盒中心（Unity Center Pivot 操控方式） */
+  let transformGizmoProxy: THREE.Object3D | null = null;
+  let transformGizmoProxyDrag: {
+    target: THREE.Object3D;
+    proxyPosStart: THREE.Vector3;
+    proxyQuatStart: THREE.Quaternion;
+    targetWorldPosStart: THREE.Vector3;
+    targetWorldQuatStart: THREE.Quaternion;
+    pivotWorldStart: THREE.Vector3;
+    parentMatrixWorldInvStart: THREE.Matrix4;
+    parentWorldQuatInvStart: THREE.Quaternion;
+  } | null = null;
+  let transformGizmoPointerActive = false;
+  let transformGizmoStaticBase: { base: THREE.Vector3; nodeId: string | null } | null = null;
+  let onTransformGizmoObjectChange: (() => void) | null = null;
+  let onTransformGizmoMouseDown: (() => void) | null = null;
+  let onTransformGizmoDraggingChanged: ((e: { value: unknown }) => void) | null = null;
+  /** 指针事件先打标记，真正同步留到 animate 每帧只做一次（避免 120Hz pointermove 反复重算） */
+  let transformGizmoPendingChange = false;
+  /** 拖动会话内缓存物体局部包围盒（pivot 非 center 时避免每帧整树遍历） */
+  let transformGizmoDragBBoxCache: WeakMap<THREE.Object3D, THREE.Box3> | null = null;
+  let pendingAnimSegmentRevisionBump = false;
+  let pendingClipListRevisionBump = false;
+
   function init3D() {
     if (!editorAlive) return;
     if (scene && renderer && canvasEl.value) return;
@@ -1154,6 +1226,7 @@ export function useMovieEditor() {
     const w = viewportEl.value.clientWidth;
     const h = viewportEl.value.clientHeight;
 
+    disposeTransformControls();
     editorSessionGen++;
     const bgColor = new THREE.Color(SCENE_VIEWPORT_BG);
     scene = new THREE.Scene();
@@ -1300,6 +1373,7 @@ export function useMovieEditor() {
     }
     bindWebGlContextGuards();
     bindViewportPicking();
+    initTransformControls();
     syncEditorGizmosVisibility();
     bindViewportResizeObserver();
     animate();
@@ -1384,13 +1458,25 @@ export function useMovieEditor() {
         viewportPickState = { x: e.clientX, y: e.clientY, time: performance.now() };
         return;
       }
+      // 命中坐标轴操作柄：交给 TransformControls，不触发 Orbit 旋转/模型点选
+      if (isTransformGizmoHovering() || transformGizmoDragging.value) {
+        viewportPickState = null;
+        transformGizmoPointerActive = true;
+        return;
+      }
       viewportPickState = { x: e.clientX, y: e.clientY, time: performance.now() };
       // 按下立刻进入旋转态：不要等 8px，也不要先做大 GLB 悬停拾取
       beginOrbitVisualSuspend();
     };
 
     onCanvasPointerUp = (e: PointerEvent) => {
-      if (e.button !== 0 || e.isPrimary === false || !viewportPickState) return;
+      if (e.button !== 0 || e.isPrimary === false) return;
+      if (transformGizmoPointerActive) {
+        transformGizmoPointerActive = false;
+        viewportPickState = null;
+        return;
+      }
+      if (!viewportPickState) return;
       if (isPresentationUiTarget(e.target)) {
         viewportPickState = null;
         return;
@@ -1454,6 +1540,15 @@ export function useMovieEditor() {
         return;
       }
       lastViewportPointer = { x: e.clientX, y: e.clientY };
+      if (transformGizmoDragging.value || isTransformGizmoHovering()) {
+        pendingHoverPointer = null;
+        if (hoverPickRaf) {
+          cancelAnimationFrame(hoverPickRaf);
+          hoverPickRaf = 0;
+        }
+        if (hoverModelId.value) clearHoverTarget();
+        return;
+      }
       if (viewportPickState || viewportInteracting || orbitDragVisualsSuspended || orbitSettling) return;
       scheduleHoverPick(e.clientX, e.clientY);
     };
@@ -2011,6 +2106,438 @@ export function useMovieEditor() {
     if (!visible) {
       hideAllPivotHelpers();
     }
+    syncTransformControlsAttachment();
+  }
+
+  // ── Three TransformControls：选中模型/子节点后的移动、旋转坐标轴 ──
+
+  function disposeTransformControls() {
+    const tc = transformControls;
+    if (tc) {
+      if (onTransformGizmoObjectChange) tc.removeEventListener("objectChange", onTransformGizmoObjectChange);
+      if (onTransformGizmoMouseDown) tc.removeEventListener("mouseDown", onTransformGizmoMouseDown);
+      if (onTransformGizmoDraggingChanged) {
+        tc.removeEventListener("dragging-changed", onTransformGizmoDraggingChanged);
+      }
+      try {
+        tc.detach();
+      } catch {
+        /* ignore */
+      }
+      try {
+        tc.dispose();
+      } catch {
+        /* ignore */
+      }
+      transformControls = null;
+    }
+    if (transformControlHelper) {
+      transformControlHelper.parent?.remove(transformControlHelper);
+      transformControlHelper = null;
+    }
+    if (transformGizmoProxy) {
+      transformGizmoProxy.parent?.remove(transformGizmoProxy);
+      transformGizmoProxy = null;
+    }
+    transformGizmoProxyDrag = null;
+    transformControlObject = null;
+    transformGizmoPointerActive = false;
+    transformGizmoStaticBase = null;
+    transformGizmoDragging.value = false;
+    transformGizmoVisible.value = false;
+    transformGizmoPendingChange = false;
+    transformGizmoDragBBoxCache = null;
+    pendingAnimSegmentRevisionBump = false;
+    pendingClipListRevisionBump = false;
+    onTransformGizmoObjectChange = null;
+    onTransformGizmoMouseDown = null;
+    onTransformGizmoDraggingChanged = null;
+  }
+
+  function isTransformGizmoHovering(): boolean {
+    if (!transformControls || !transformControlHelper || !transformControlHelper.visible) return false;
+    if (!transformControls.enabled || !transformControls.object) return false;
+    return !!transformControls.axis || transformControls.dragging;
+  }
+
+  function setTransformGizmoMode(mode: "translate" | "rotate") {
+    if (mode !== "translate" && mode !== "rotate") return;
+    if (transformGizmoMode.value === mode) return;
+    transformGizmoMode.value = mode;
+    if (transformControls) transformControls.setMode(mode);
+    requestViewportRender();
+  }
+
+  function toggleTransformGizmoSpace() {
+    transformGizmoSpace.value = transformGizmoSpace.value === "world" ? "local" : "world";
+    syncTransformControlsAttachment();
+    if (transformControls) transformControls.setSpace(transformGizmoSpace.value);
+    requestViewportRender();
+  }
+
+  function getTransformGizmoTarget(): THREE.Object3D | null {
+    if (viewOnly.value || isPreviewMode.value) return null;
+    if (!selModelId.value) return null;
+    return getTransformTarget(selModelId.value, selModelNodeId.value);
+  }
+
+  function ensureTransformGizmoProxy(): THREE.Object3D {
+    if (!transformGizmoProxy) {
+      const proxy = new THREE.Object3D();
+      proxy.name = "__editorTransformGizmoProxy";
+      proxy.userData.isEditorGizmo = true;
+      transformGizmoProxy = proxy;
+    }
+    if (scene && transformGizmoProxy.parent !== scene) scene.add(transformGizmoProxy);
+    return transformGizmoProxy;
+  }
+
+  function getTransformGizmoMeshCenterLocal(target: THREE.Object3D): THREE.Vector3 {
+    const bbox = calcObjectLocalBBox(target);
+    if (bbox.isEmpty()) return new THREE.Vector3(0, 0, 0);
+    return bbox.getCenter(new THREE.Vector3());
+  }
+
+  /** 局部空间：世界=当前位置；局部=模型 mesh 包围盒中心（参考 Unity Center 操控点） */
+  function getTransformGizmoLocalPivotLocal(target: THREE.Object3D, centerLocal: THREE.Vector3): THREE.Vector3 {
+    const seg = editingSeg.value;
+    const useSeg = !!seg && animSegmentsBelongToCurrentSelection();
+    const pivotType = useSeg ? seg.pivot || "center" : "center";
+    if (pivotType === "center") return centerLocal.clone();
+    return getPivotPointLocal(target, pivotType);
+  }
+
+  function updateTransformGizmoProxyPose(target: THREE.Object3D) {
+    if (transformGizmoSpace.value !== "local" || !target) return;
+    if (transformControls?.dragging) return;
+    const proxy = ensureTransformGizmoProxy();
+    target.updateWorldMatrix(true, true);
+    const centerLocal = getTransformGizmoMeshCenterLocal(target);
+    const worldQuat = new THREE.Quaternion();
+    target.getWorldQuaternion(worldQuat);
+    const centerWorld = target.localToWorld(centerLocal.clone());
+    proxy.position.copy(centerWorld);
+    proxy.quaternion.copy(worldQuat);
+    proxy.scale.set(1, 1, 1);
+    proxy.updateMatrixWorld(true);
+  }
+
+  function beginTransformGizmoProxyDrag(target: THREE.Object3D) {
+    const tc = transformControls;
+    const proxy = transformGizmoProxy;
+    if (!tc || !proxy || !target) {
+      transformGizmoProxyDrag = null;
+      return;
+    }
+    target.updateWorldMatrix(true, true);
+    const centerLocal = getTransformGizmoMeshCenterLocal(target);
+    const pivotLocal = getTransformGizmoLocalPivotLocal(target, centerLocal);
+    const targetWorldPosStart = new THREE.Vector3();
+    target.getWorldPosition(targetWorldPosStart);
+    const targetWorldQuatStart = new THREE.Quaternion();
+    target.getWorldQuaternion(targetWorldQuatStart);
+    const pivotWorldStart = target.localToWorld(pivotLocal.clone());
+    const parent = target.parent;
+    const parentMatrixWorldInvStart = new THREE.Matrix4();
+    const parentWorldQuatInvStart = new THREE.Quaternion();
+    if (parent) {
+      parent.updateWorldMatrix(true, false);
+      parentMatrixWorldInvStart.copy(parent.matrixWorld).invert();
+      parent.getWorldQuaternion(parentWorldQuatInvStart);
+      parentWorldQuatInvStart.invert();
+    } else {
+      parentMatrixWorldInvStart.identity();
+      parentWorldQuatInvStart.identity();
+    }
+    transformGizmoProxyDrag = {
+      target,
+      proxyPosStart: proxy.position.clone(),
+      proxyQuatStart: proxy.quaternion.clone(),
+      targetWorldPosStart,
+      targetWorldQuatStart,
+      pivotWorldStart,
+      parentMatrixWorldInvStart,
+      parentWorldQuatInvStart
+    };
+  }
+
+  /** 把局部代理上的拖拽增量换算回真实目标（局部旋转围绕 mesh 中心，位置做支点补偿） */
+  function applyTransformGizmoProxyToTarget(): boolean {
+    const tc = transformControls;
+    const drag = transformGizmoProxyDrag;
+    const proxy = transformGizmoProxy;
+    if (!tc || !drag || !proxy) return false;
+    const target = drag.target;
+    if (tc.mode === "rotate") {
+      const deltaWorld = proxy.quaternion.clone().multiply(drag.proxyQuatStart.clone().invert());
+      const offsetStart = drag.pivotWorldStart.clone().sub(drag.targetWorldPosStart);
+      const newOffset = offsetStart.applyQuaternion(deltaWorld);
+      const newWorldPos = drag.pivotWorldStart.clone().sub(newOffset);
+      const newWorldQuat = deltaWorld.clone().multiply(drag.targetWorldQuatStart).normalize();
+      const newLocalPos = newWorldPos.applyMatrix4(drag.parentMatrixWorldInvStart);
+      const newLocalQuat = drag.parentWorldQuatInvStart.clone().multiply(newWorldQuat).normalize();
+      target.position.copy(newLocalPos);
+      target.quaternion.copy(newLocalQuat);
+    } else {
+      const deltaWorld = proxy.position.clone().sub(drag.proxyPosStart);
+      const newWorldPos = drag.targetWorldPosStart.clone().add(deltaWorld);
+      const newLocalPos = newWorldPos.applyMatrix4(drag.parentMatrixWorldInvStart);
+      const newLocalQuat = drag.parentWorldQuatInvStart
+        .clone()
+        .multiply(drag.targetWorldQuatStart)
+        .normalize();
+      target.position.copy(newLocalPos);
+      target.quaternion.copy(newLocalQuat);
+    }
+    target.updateMatrixWorld(true);
+    return true;
+  }
+
+  function syncTransformControlsAttachment() {
+    const tc = transformControls;
+    if (!tc || !scene) {
+      transformGizmoVisible.value = false;
+      return;
+    }
+    const target = getTransformGizmoTarget();
+    const visible = !!target && isEditorGizmoVisible();
+    transformControlObject = target;
+    const useLocalProxy = !!target && transformGizmoSpace.value === "local";
+    let attached: THREE.Object3D | null = target;
+    if (useLocalProxy && target) {
+      updateTransformGizmoProxyPose(target);
+      attached = transformGizmoProxy;
+    }
+    // 拖动中不重挂对象，避免打断当前拖拽
+    if (!tc.dragging) {
+      const desired = attached ?? null;
+      const current = tc.object ?? null;
+      if (current !== desired) {
+        if (desired) tc.attach(desired);
+        else tc.detach();
+      }
+    }
+    transformGizmoVisible.value = visible;
+    if (transformControlHelper) transformControlHelper.visible = visible;
+    if (!tc.dragging) tc.enabled = visible;
+    if (tc.mode !== transformGizmoMode.value) tc.setMode(transformGizmoMode.value);
+    if (tc.space !== transformGizmoSpace.value) tc.setSpace(transformGizmoSpace.value);
+    // 空闲 on-demand 渲染：挂载/移动坐标轴后必须标脏，否则切模型后要等下一次交互才出画。
+    viewportNeedsRender = true;
+  }
+
+  function initTransformControls() {
+    if (!scene || !camera || !canvasEl.value) return;
+    if (transformControls) disposeTransformControls();
+    const tc = new TransformControls(camera, canvasEl.value);
+    transformControls = tc;
+    tc.setMode(transformGizmoMode.value);
+    tc.setSpace(transformGizmoSpace.value);
+    tc.setSize(0.9);
+    // 仅保留 X/Y/Z 轴向操作柄，减少遮挡与误触
+    tc.showXY = false;
+    tc.showYZ = false;
+    tc.showXZ = false;
+    tc.translationSnap = null;
+    tc.rotationSnap = null;
+
+    onTransformGizmoMouseDown = () => {
+      transformGizmoPointerActive = true;
+      transformGizmoDragging.value = true;
+      transformGizmoPendingChange = false;
+      transformGizmoDragBBoxCache = new WeakMap();
+      pendingAnimSegmentRevisionBump = false;
+      pendingClipListRevisionBump = false;
+      if (controls) controls.enabled = false;
+      clearHoverTarget();
+      pendingHoverPointer = null;
+      if (hoverPickRaf) {
+        cancelAnimationFrame(hoverPickRaf);
+        hoverPickRaf = 0;
+      }
+      const target = transformControlObject ?? tc.object ?? null;
+      transformGizmoStaticBase = null;
+      if (target) {
+        if (editingSeg.value && animSegmentsBelongToCurrentSelection()) {
+          resetClipMultiTransformSnap(editingSeg.value, editingSegMode.value);
+        } else {
+          const nodeId = selModelNodeId.value;
+          const baseArr = nodeId
+            ? target.userData?.baseLocalPos || [target.position.x, target.position.y, target.position.z]
+            : target.userData?.basePos || selModel.value?.basePosition || DEFAULT_MODEL_BASE_POSITION;
+          transformGizmoStaticBase = {
+            base: new THREE.Vector3(baseArr[0], baseArr[1], baseArr[2]),
+            nodeId
+          };
+        }
+      }
+      if (tc.object === transformGizmoProxy && transformControlObject) {
+        beginTransformGizmoProxyDrag(transformControlObject);
+      } else {
+        transformGizmoProxyDrag = null;
+      }
+      viewportInteractionKeepAliveUntil = Math.max(viewportInteractionKeepAliveUntil, performance.now() + 600);
+      requestViewportRender();
+    };
+
+    onTransformGizmoObjectChange = () => {
+      // 只打脏标记；animate 在出画前统一执行一次 handleTransformGizmoObjectChange
+      transformGizmoPendingChange = true;
+      viewportNeedsRender = true;
+    };
+
+    onTransformGizmoDraggingChanged = (e: { value: unknown }) => {
+      const dragging = !!e?.value;
+      transformGizmoDragging.value = dragging;
+      if (dragging) {
+        transformGizmoPointerActive = true;
+        if (controls) controls.enabled = false;
+      } else {
+        if (controls) controls.enabled = true;
+        if (transformGizmoPendingChange) {
+          transformGizmoPendingChange = false;
+          handleTransformGizmoObjectChange();
+        }
+        finalizeTransformGizmoDrag();
+      }
+      requestViewportRender();
+    };
+
+    tc.addEventListener("mouseDown", onTransformGizmoMouseDown);
+    tc.addEventListener("objectChange", onTransformGizmoObjectChange);
+    tc.addEventListener("dragging-changed", onTransformGizmoDraggingChanged);
+
+    const helper = tc.getHelper();
+    helper.userData.isEditorGizmo = true;
+    helper.userData.isSelectionHelper = true;
+    helper.visible = false;
+    transformControlHelper = helper;
+    scene.add(helper);
+    transformControlObject = null;
+    syncTransformControlsAttachment();
+  }
+
+  function handleTransformGizmoObjectChange() {
+    const tc = transformControls;
+    const target = transformControlObject ?? tc?.object ?? null;
+    if (!tc || !target) return;
+    const proxyActive =
+      tc.object === transformGizmoProxy &&
+      !!transformGizmoProxyDrag &&
+      transformGizmoProxyDrag.target === target;
+    if (proxyActive) applyTransformGizmoProxyToTarget();
+    const seg = editingSeg.value;
+    const useSeg = !!seg && animSegmentsBelongToCurrentSelection();
+    if (useSeg && seg) {
+      const mode: "start" | "end" = editingSegMode.value === "end" ? "end" : "start";
+      const posKey = mode === "start" ? "startPos" : "endPos";
+      const rotKey = mode === "start" ? "startRot" : "endRot";
+      const scaleKey = mode === "start" ? "startScale" : "endScale";
+      if (proxyActive) {
+        // 局部空间已按 mesh 中心完成旋转/位移换算，直接写回段数据并同步
+        syncSegToMesh(seg, target, mode);
+        liveSeg(seg, mode);
+      } else if (tc.mode === "rotate") {
+        // TransformControls 已直接改写 mesh.quaternion；先把新旋转写入 seg，再还原 mesh 为旧姿态，
+        // 交给 onRotChange 计算 pivot 非 center 时的位置补偿（与右侧旋转输入框同一路径）。
+        const prevPos = Array.isArray(seg[posKey]) ? [...seg[posKey]] : [0, 0, 0];
+        const prevRot = Array.isArray(seg[rotKey]) ? [...seg[rotKey]] : [0, 0, 0];
+        const prevScale = seg[scaleKey] ?? 1;
+        const oldPos = target.position.clone();
+        const oldScale = target.scale.clone();
+        syncSegToMesh(seg, target, mode);
+        const nextRot = Array.isArray(seg[rotKey]) ? [...seg[rotKey]] : [0, 0, 0];
+        seg[posKey] = prevPos;
+        seg[rotKey] = prevRot;
+        seg[scaleKey] = prevScale;
+        const prevQuat = new THREE.Quaternion();
+        if (selModel.value) {
+          const { rot: prevAbsRotDeg } = segModeToAbsoluteTransform(selModel.value, selModelNodeId.value, seg, mode);
+          const rad = [
+            (prevAbsRotDeg[0] * Math.PI) / 180,
+            (prevAbsRotDeg[1] * Math.PI) / 180,
+            (prevAbsRotDeg[2] * Math.PI) / 180
+          ];
+          prevQuat.setFromEuler(new THREE.Euler(rad[0], rad[1], rad[2], "XYZ"));
+        }
+        seg[rotKey] = nextRot;
+        target.position.copy(oldPos);
+        target.quaternion.copy(prevQuat);
+        target.scale.copy(oldScale);
+        onRotChange(seg, mode);
+      } else {
+        syncSegToMesh(seg, target, mode);
+        liveSeg(seg, mode);
+      }
+      if (selModelId.value) updateActivePivotHelper(selModelId.value);
+    } else {
+      // 无动画段时（静态模型/子部件）：直接同步模型表单的位置/旋转字段
+      if (tc.mode === "rotate") {
+        mRot[0] = round3((target.rotation.x * 180) / Math.PI);
+        mRot[1] = round3((target.rotation.y * 180) / Math.PI);
+        mRot[2] = round3((target.rotation.z * 180) / Math.PI);
+        if (proxyActive) {
+          // 局部旋转围绕 mesh 中心，位置会被补偿，需要一并回写位移偏移
+          const baseVec =
+            transformGizmoStaticBase?.nodeId === selModelNodeId.value ? transformGizmoStaticBase?.base : null;
+          if (baseVec) {
+            const off = target.position.clone().sub(baseVec);
+            mOff[0] = round3(off.x);
+            mOff[1] = round3(off.y);
+            mOff[2] = round3(off.z);
+            applyMCfgLive("position");
+          }
+        }
+        applyMCfgLive("rotation");
+      } else {
+        const baseVec = transformGizmoStaticBase?.nodeId === selModelNodeId.value ? transformGizmoStaticBase?.base : null;
+        if (baseVec) {
+          const off = target.position.clone().sub(baseVec);
+          mOff[0] = round3(off.x);
+          mOff[1] = round3(off.y);
+          mOff[2] = round3(off.z);
+          applyMCfgLive("position");
+        }
+      }
+    }
+    // 拖动期间保持连续出画，避免按 targetFps 节流时坐标轴/模型更新一顿一顿
+    viewportNeedsRender = true;
+    viewportInteractionKeepAliveUntil = Math.max(viewportInteractionKeepAliveUntil, performance.now() + 500);
+    requestViewportRender();
+  }
+
+  function finalizeTransformGizmoDrag() {
+    transformGizmoPointerActive = false;
+    transformGizmoDragging.value = false;
+    transformGizmoPendingChange = false;
+    transformGizmoDragBBoxCache = null;
+    transformGizmoProxyDrag = null;
+    const seg = editingSeg.value;
+    const useSeg = !!seg && animSegmentsBelongToCurrentSelection();
+    if (!useSeg && selModel.value) {
+      const ch = getActiveChapter();
+      if (ch) {
+        // 静态移动/缩放写回当前目标配置与会话草稿
+        syncWritableModelConfigFromForm(ch);
+        captureSelectionSession(ch.id, selModel.value.id, selModelNodeId.value);
+      }
+    }
+    if (useSeg && activeAnimClipId.value && !clipAutoCommitSuppressed) {
+      scheduleLiveClipBatch();
+    }
+    // 拖动期间被合并的 UI 刷新标记，松手后统一补一次
+    if (pendingAnimSegmentRevisionBump) {
+      pendingAnimSegmentRevisionBump = false;
+      animSegmentRevision.value++;
+    }
+    if (pendingClipListRevisionBump) {
+      pendingClipListRevisionBump = false;
+      bumpAnimClipListRevision();
+    }
+    transformGizmoStaticBase = null;
+    syncTransformControlsAttachment();
+    viewportNeedsRender = true;
+    requestViewportRender();
   }
 
   function layoutEditorGizmosNearScene() {
@@ -2382,6 +2909,10 @@ export function useMovieEditor() {
     const box = new THREE.Box3();
     meshes.forEach(group => box.expandByObject(group));
     layoutPlus360Look(plus360LookRoot, box, gridHeight.value);
+    // 点光设计为每帧跟随相机：布局会把点光重置回固定偏移位置，
+    // 若只靠逐帧 lerp 追回相机，每次重排（如悬停/选中触发）都会出现一帧曝光凹陷，
+    // 鼠标滑动时表现为整屏规律性闪烁。这里直接吸附到相机，保持布局前后光照一致。
+    if (camera) syncPlus360CameraLight(plus360LookRoot, camera, 10);
     if (controls) {
       const limits = getPlus360OrbitLimits(plus360LookRoot, box);
       controls.minDistance = limits.minDistance;
@@ -2407,6 +2938,53 @@ export function useMovieEditor() {
     requestViewportRender();
   }
 
+  /** plus360 展厅布局/fog/阴影/相机灯：需要两遍全场景 traverse（expandByObject），单独拆出以便按帧合并 */
+  function syncPlus360SceneLayout() {
+    if (!plus360LookActive.value || !scene || !renderer || !plus360LookRoot) return;
+    plus360LookRoot.visible = true;
+    layoutPlus360LookFromScene();
+    const box = new THREE.Box3();
+    meshes.forEach(root => {
+      if (root.visible) box.expandByObject(root);
+    });
+    if (box.isEmpty()) box.setFromCenterAndSize(new THREE.Vector3(0, 1, 0), new THREE.Vector3(2, 2, 2));
+    const fogRange = getPlus360FogRange(plus360LookRoot, box);
+    if (fogRange) {
+      if (!(scene.fog instanceof THREE.Fog)) scene.fog = new THREE.Fog(0x000000, fogRange.near, fogRange.far);
+      else {
+        scene.fog.color.set(0x000000);
+        scene.fog.near = fogRange.near;
+        scene.fog.far = fogRange.far;
+      }
+    } else {
+      scene.fog = null;
+    }
+    configurePlus360Shadows(plus360LookRoot, renderer, box, gridHeight.value);
+    meshes.forEach(root => bindPlus360ShadowCasters(root));
+    if (camera) syncPlus360CameraLight(plus360LookRoot, camera);
+  }
+
+  /**
+   * 同一帧内合并 plus360 场景布局请求。
+   * rebuildOutlineForObject → syncModelConfigOutlinePass → syncEditorComposerPasses → syncSceneLookPasses
+   * 每个被改目标都会调一次 applyPlus360LookOverrides；若每次都全场景 traverse，
+   * 选中/点选模型时成本 = 目标数 × 全部模型节点数，大 GLB 会直接卡死主线程。
+   */
+  let plus360SceneLayoutPending = false;
+  function schedulePlus360SceneLayout() {
+    if (plus360SceneLayoutPending) return;
+    plus360SceneLayoutPending = true;
+    const raf = typeof requestAnimationFrame === "function"
+      ? requestAnimationFrame
+      : (cb: FrameRequestCallback) => setTimeout(() => cb(performance.now()), 16) as any;
+    raf(() => {
+      plus360SceneLayoutPending = false;
+      if (!editorAlive || !plus360LookActive.value) return;
+      syncPlus360SceneLayout();
+      requestViewportRender();
+    });
+  }
+
   function applyPlus360LookOverrides() {
     if (!plus360LookActive.value || !scene || !renderer) return;
     // 目标站：clearColor 为纯黑（renderer.getClearColor()=[0,0,0]），scene.background=null。
@@ -2429,29 +3007,8 @@ export function useMovieEditor() {
     if (hueSatPass) hueSatPass.enabled = false;
     if (brightContrastPass) brightContrastPass.enabled = false;
     syncAntialiasingPasses();
-    if (plus360LookRoot) {
-      plus360LookRoot.visible = true;
-      layoutPlus360LookFromScene();
-      const box = new THREE.Box3();
-      meshes.forEach(root => {
-        if (root.visible) box.expandByObject(root);
-      });
-      if (box.isEmpty()) box.setFromCenterAndSize(new THREE.Vector3(0, 1, 0), new THREE.Vector3(2, 2, 2));
-      const fogRange = getPlus360FogRange(plus360LookRoot, box);
-      if (fogRange) {
-        if (!(scene.fog instanceof THREE.Fog)) scene.fog = new THREE.Fog(0x000000, fogRange.near, fogRange.far);
-        else {
-          scene.fog.color.set(0x000000);
-          scene.fog.near = fogRange.near;
-          scene.fog.far = fogRange.far;
-        }
-      } else {
-        scene.fog = null;
-      }
-      configurePlus360Shadows(plus360LookRoot, renderer, box, gridHeight.value);
-      meshes.forEach(root => bindPlus360ShadowCasters(root));
-      if (camera) syncPlus360CameraLight(plus360LookRoot, camera);
-    }
+    // 场景布局（全场景 traverse）不在同步路径里做，合并到下一帧一次
+    schedulePlus360SceneLayout();
     requestViewportRender();
   }
 
@@ -2481,6 +3038,9 @@ export function useMovieEditor() {
       scene.add(plus360LookRoot);
       plus360LookActive.value = true;
       applyPlus360LookOverrides();
+      // 首帧必须同步完成场景布局：framePlus360ViewOnce 依赖布局写入的 orbit min/max 距离，
+      // 若等下一帧合并布局，相机会被旧距离限制夹住且不会自动重框。
+      syncPlus360SceneLayout();
       applyPlus360ModelEnv();
       framePlus360ViewOnce();
     } catch (e) {
@@ -3591,6 +4151,8 @@ export function useMovieEditor() {
   function adaptEditorRenderPerf(frameDtSec: number) {
     if (isPresentationMode()) return;
     if (camTrans || cameraAnimating || isCameraTransitioning.value) return;
+    // 坐标轴拖动期间冻结分辨率自适应，避免中途改 DPR/RT 引起可见卡顿
+    if (transformGizmoDragging.value) return;
     if (performance.now() < editorPerfAdaptHoldUntil) return;
 
     editorFrameDts.push(frameDtSec);
@@ -4356,6 +4918,12 @@ export function useMovieEditor() {
     return t * t * (3 - 2 * t);
   }
 
+  /** 快出缓停：手动切章/进度条跳转用，第一帧就明显向目标机位推进，末尾平滑收住 */
+  function easeOutCubic(t: number) {
+    const inv = 1 - Math.max(0, Math.min(1, t));
+    return 1 - inv * inv * inv;
+  }
+
   /** 运镜按实际渲染帧增量推进，避免节点切换阻塞主线程后墙钟超时直接跳到终点 */
   function advanceCameraTransition(now: number) {
     if (!camTrans || !camera || !controls) return;
@@ -5046,23 +5614,41 @@ export function useMovieEditor() {
     __mark();
 
     const orbitBusy = viewportInteracting || orbitSettling || !!viewportPickState;
+    const dragBusy = transformGizmoDragging.value || transformControls?.dragging === true;
     const mediaPlaying = !!(
       isPlaying.value ||
       (videoEl.value && !videoEl.value.paused && !videoEl.value.ended)
     );
     const playbackActive = isAnyPlaybackActive() || mediaPlaying;
 
+    // 播放/预览时隐藏坐标轴，停止后恢复；拖动过程中不切换 enabled（否则会中断拖拽）
+    if (transformControls && !transformGizmoDragging.value && !transformControls.dragging) {
+      const gizmoActive = isEditorGizmoVisible() && !playbackActive && !!transformControlObject;
+      const wasHelperVisible = !!transformControlHelper?.visible;
+      if (transformControls.enabled !== gizmoActive) transformControls.enabled = gizmoActive;
+      if (transformControlHelper && transformControlHelper.visible !== gizmoActive) {
+        transformControlHelper.visible = gizmoActive;
+        viewportNeedsRender = true;
+      }
+      if (gizmoActive && !wasHelperVisible && transformGizmoSpace.value === "local" && transformControlObject) {
+        updateTransformGizmoProxyPose(transformControlObject);
+      }
+      if (transformGizmoVisible.value !== gizmoActive) transformGizmoVisible.value = gizmoActive;
+    }
+
     const targetInterval = 1000 / targetFps.value;
     const sinceLastPresent = viewportLastPresentAt ? now - viewportLastPresentAt : targetInterval;
     qaRafTicks++;
     const cameraBusy = !!(camTrans || cameraAnimating || clipCameraMovingThisFrame);
     // 拖转/阻尼惯性必须每帧出画，否则会一顿一顿再补到目标角。
+    // 坐标轴拖动同理：按 targetFps 节流会让拖拽变成 30fps 的「一顿一顿」。
     // 手机运镜同样不节流：30fps 出画在 90Hz 屏上会明显发抖。
     if (
       viewportLastPresentAt &&
       sinceLastPresent < targetInterval * 0.9 &&
       !cameraBusy &&
       !orbitBusy &&
+      !dragBusy &&
       !dampingMoving
     ) {
       qaThrottleSkips++;
@@ -5075,7 +5661,7 @@ export function useMovieEditor() {
       {
         playing: playbackActive || interactionKeepAlive,
         cameraTransition: !!(camTrans || cameraAnimating || clipCameraMovingThisFrame),
-        orbitBusy,
+        orbitBusy: orbitBusy || dragBusy,
         dampingMoving,
         needsRender: viewportNeedsRender || interactionKeepAlive
       },
@@ -5085,6 +5671,12 @@ export function useMovieEditor() {
       return;
     }
     viewportNeedsRender = false;
+
+    // 坐标轴拖动：指针事件只打标记，这里每帧合并执行一次同步，保证渲染前状态已更新
+    if (transformGizmoPendingChange) {
+      transformGizmoPendingChange = false;
+      handleTransformGizmoObjectChange();
+    }
 
     const frameDtSec = viewportLastPresentAt
       ? Math.min(sinceLastPresent / 1000, 0.05)
@@ -5133,8 +5725,8 @@ export function useMovieEditor() {
 
     // 播放锁期间跳过 overlay/gizmo/自适应扫描，只推进时钟 + 位姿 + 运镜
     if (!playbackActive && !isViewportMotionBusy()) {
-      // 拖拽旋转时禁止整树 overlay/gizmo，否则选中动画后转镜头会一顿一顿
-      if (!orbitBusy && (!lastOverlaySyncAt || now - lastOverlaySyncAt > 200)) {
+      // 拖拽旋转/拖坐标轴时禁止整树 overlay/gizmo，否则选中动画后转镜头/拖拽会一顿一顿
+      if (!orbitBusy && !dragBusy && (!lastOverlaySyncAt || now - lastOverlaySyncAt > 200)) {
         lastOverlaySyncAt = now;
         syncTransformVisualOverlays();
         updateEditorGizmoScales();
@@ -5147,7 +5739,7 @@ export function useMovieEditor() {
     if (isPresentationMode()) {
       adaptPresentationRenderPerf(frameDtSec, lastRenderViewportMs);
     }
-    if (!playbackActive && !orbitBusy) {
+    if (!playbackActive && !orbitBusy && !dragBusy) {
       adaptEditorRenderPerf(frameDtSec);
     }
     if (plus360LookActive.value && plus360LookRoot) {
@@ -6801,7 +7393,23 @@ export function useMovieEditor() {
     return playThroughClock ? playThroughClock.time : null;
   }
 
+  function restorePlayThroughVideoRate(video?: HTMLVideoElement | null) {
+    if (!playThroughCatchUpRateActive) return;
+    playThroughCatchUpRateActive = false;
+    const v = video ?? videoEl.value;
+    if (!v) return;
+    const base = Number(playbackRate.value) || 1;
+    if (Math.abs(v.playbackRate - base) > 1e-3) {
+      try {
+        v.playbackRate = base;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
   function startPlayThroughClock(timelineTime: number) {
+    restorePlayThroughVideoRate();
     playThroughClock = {
       time: timelineTime,
       lastNow: performance.now(),
@@ -6819,6 +7427,7 @@ export function useMovieEditor() {
   }
 
   function stopPlayThroughClock() {
+    restorePlayThroughVideoRate();
     playThroughClock = null;
     if (typeof window !== "undefined") {
       (window as any).__movieEditorPlayThrough = null;
@@ -6873,9 +7482,16 @@ export function useMovieEditor() {
   }
 
   /** play-through（3D 墙钟）与 video 时钟对齐参数。差值很小时直接交接，中等差值用有界速率收敛。 */
-  const PLAY_THROUGH_ALIGN_EPS = 0.06; // 差值 ≤ 此值：视为对齐，可安全交接给视频时钟
-  const PLAY_THROUGH_SLEW_RATE = 0.6; // 每秒最多修正 0.6s（且每帧 ≤ 0.9*dt），保证 3D 时钟单调前进
+  // 交接必须满足「视频不落后」，否则交接后的下一帧 3D 会按旧视频时间采样，出现一帧回退。
+  const PLAY_THROUGH_HANDOFF_LAG_MAX = 0.005;
+  const PLAY_THROUGH_HANDOFF_LEAD_MAX = 0.02;
+  // 视频领先墙钟时，最多把 3D 墙钟加快 50% 去追（仍保证单调前进）。
+  const PLAY_THROUGH_SLEW_MAX_RATE = 0.5;
   const PLAY_THROUGH_SEEK_GAP = 0.6; // 差值超过此值：让「视频」一次性前追到墙钟，而不是把 3D 倒回
+  // 视频略落后墙钟时：不减速 3D 墙钟（旧实现每帧减 12% 速度，切章后约 0.5s 节奏被拖慢，
+  // 体感就是「顿一下」）；改为让视频临时小幅加速追上，追平后正常交接。
+  const PLAY_THROUGH_CATCHUP_MAX_BOOST = 0.4; // 最多 1.4x 瞬时倍速
+  const PLAY_THROUGH_CATCHUP_GAP_SEC = 0.24; // gap / 0.24 => 所需倍速增量
 
   function syncPlayThroughClockUi() {
     if (!playThroughClock) return;
@@ -6952,13 +7568,16 @@ export function useMovieEditor() {
       return;
     }
     const gap = live - vt; // >0：3D 领先视频
-    if (Math.abs(gap) <= PLAY_THROUGH_ALIGN_EPS) {
-    // 仅当媒体确认在前进时才交接；否则会在 buffering 卡住时把 3D 一起冻住。
-    if (playThroughClock.stableTicks < 2) {
-      syncPlayThroughClockUi();
-      return;
-    }
-    // 已对齐：交接给视频时钟（差值 ≤60ms，视觉上连续）
+    // 仅当媒体确认在前进、且视频不落后于 3D 时钟时才交接；
+    // 否则交接后下一帧会按旧的 video.currentTime 采样，模型/进度条出现「倒退一帧」。
+    if (
+      gap <= PLAY_THROUGH_HANDOFF_LAG_MAX &&
+      gap >= -PLAY_THROUGH_HANDOFF_LEAD_MAX
+    ) {
+      if (playThroughClock.stableTicks < 2) {
+        syncPlayThroughClockUi();
+        return;
+      }
       stopPlayThroughClock();
       clearPlaybackSeekTarget();
       const aligned = Math.max(live, vt);
@@ -6968,19 +7587,40 @@ export function useMovieEditor() {
       currentTime.value = aligned;
       return;
     }
-    if (Math.abs(gap) <= PLAY_THROUGH_SEEK_GAP) {
-      // 平滑收敛：每帧最多修正 min(速率*dt, 0.9*dt)，保证时钟仍单调前进，绝不回退
-      const maxStep = Math.min(PLAY_THROUGH_SLEW_RATE * dt, dt * 0.9);
-      playThroughClock.time += Math.max(-maxStep, Math.min(maxStep, -gap));
+    if (gap > 0 && gap <= PLAY_THROUGH_SEEK_GAP) {
+      // 视频略微落后（常见于切章后 seek 落地延迟 20–100ms）：
+      // 3D 墙钟保持 1x 实速（绝不拖慢动画），让视频临时小幅加速追上，随后无缝交接。
+      const baseRate = Number(playbackRate.value) || 1;
+      const boost = Math.max(
+        0.08,
+        Math.min(PLAY_THROUGH_CATCHUP_MAX_BOOST, gap / PLAY_THROUGH_CATCHUP_GAP_SEC)
+      );
+      const targetRate = baseRate * (1 + boost);
+      if (Math.abs(video.playbackRate - targetRate) > 0.005) {
+        try {
+          video.playbackRate = targetRate;
+          playThroughCatchUpRateActive = true;
+        } catch {
+          /* ignore */
+        }
+      }
+      syncPlayThroughClockUi();
+      return;
+    }
+    if (gap >= -PLAY_THROUGH_SEEK_GAP) {
+      // 视频略微领先墙钟：有界快进 3D 追上（不超过当前帧增量，保证单调前进）
+      const maxStep = Math.min(PLAY_THROUGH_SLEW_MAX_RATE * dt, dt * 0.9);
+      playThroughClock.time += Math.min(maxStep, -gap);
       syncPlayThroughClockUi();
       return;
     }
     if (gap > 0) {
-      // 大跨度落后（seek/缓冲）：保留 3D 墙钟，让视频一次性前追到墙钟，绝不把 3D 倒回段首。
-    const now = performance.now();
-    if (!playThroughClock.catchUpSent || now - playThroughClock.lastCatchUpAt > 550) {
+      // 大跨度落后（seek/缓冲）：还原倍速并让视频一次性前追到墙钟，绝不把 3D 倒回段首。
+      restorePlayThroughVideoRate(video);
+      const now = performance.now();
+      if (!playThroughClock.catchUpSent || now - playThroughClock.lastCatchUpAt > 550) {
         playThroughClock.catchUpSent = true;
-      playThroughClock.lastCatchUpAt = now;
+        playThroughClock.lastCatchUpAt = now;
         const dur = Number(video.duration);
         const seekTo = Number.isFinite(dur) && dur > 0 ? Math.min(live, dur - 0.05) : live;
         try {
@@ -6991,8 +7631,8 @@ export function useMovieEditor() {
       }
       return;
     }
-    // 视频领先墙钟：同样有界快进 3D 追上，避免瞬间前跳
-    const maxStep = Math.min(PLAY_THROUGH_SLEW_RATE * dt, dt * 0.9);
+    // 视频大幅领先墙钟：有界快进 3D 追上，避免瞬间前跳
+    const maxStep = Math.min(PLAY_THROUGH_SLEW_MAX_RATE * dt, dt * 0.9);
     playThroughClock.time += Math.min(maxStep, -gap);
     syncPlayThroughClockUi();
   }
@@ -8382,11 +9022,27 @@ export function useMovieEditor() {
     const chapterId = chapter.id;
 
     if (mode === "pauseSwitch") {
-      const elapsed = Math.max(
-        0,
-        chapterLastFrameTime(chapter) - (Number(chapter.startTime) || 0)
-      );
+      clipCameraTransitionAnchor = null;
+      // 默认落到该段末帧镜头；退出预览等场景传入 elapsedSec 时按该时刻采样，
+      // 避免「时钟停在段中、镜头却飞到末帧」。
+      const elapsed =
+        typeof elapsedSec === "number" && Number.isFinite(elapsedSec)
+          ? Math.max(0, elapsedSec)
+          : Math.max(0, chapterLastFrameTime(chapter) - (Number(chapter.startTime) || 0));
       const pose = resolveCameraPoseAtElapsed(chapter, elapsed);
+      // 同章连点：镜头已经在目标位就不再「从当前位置重新起飞」（用例 76 手感）。
+      // 仅编辑页生效；用户手动转过视口时 drift 明显大于阈值，仍会重新运镜，保留归位能力。
+      if (!viewOnly.value && !isPreviewMode.value && camera && controls) {
+        const wantPos = new THREE.Vector3(pose.position[0], pose.position[1], pose.position[2]);
+        const wantTgt = new THREE.Vector3(pose.target[0], pose.target[1], pose.target[2]);
+        const drift = camera.position.distanceTo(wantPos) + controls.target.distanceTo(wantTgt);
+        if (drift < 0.02) {
+          pauseSwitchCameraActive = false;
+          syncCameraFormFromStored(chapter);
+          chapterNavLock.value = false;
+          return;
+        }
+      }
       pauseSwitchCameraActive = true;
       playSwitchCameraActive = false;
       afterCameraChapterId = chapterId;
@@ -8412,6 +9068,7 @@ export function useMovieEditor() {
     const fov = safeFrame?.fov ?? chapter.camera.fov;
 
     if (mode === "edit") {
+      clipCameraTransitionAnchor = null;
       snapCam(frame.position, frame.target, fov);
       syncCameraFormFromStored(chapter);
       chapterNavLock.value = false;
@@ -8428,6 +9085,18 @@ export function useMovieEditor() {
       afterCameraCallback = null;
       capturePlaybackCameraOrigin();
       lastClipCameraId = null;
+      // 手动切到片段中段（进度条点击）时，从当前视角起算运镜，避免一帧瞬移。
+      clipCameraTransitionAnchor = null;
+      const clipsAtCut = chapter.clips || [];
+      const clipAtCut = clipsAtCut.length ? findActiveClipAtElapsed(clipsAtCut, elapsed) : null;
+      if (clipAtCut?.camera) {
+        const { transDur } = clipCameraTransitionProgress(clipAtCut, elapsed);
+        clipCameraTransitionAnchor = {
+          clipId: clipAtCut.id,
+          startElapsed: elapsed,
+          duration: Math.max(Math.min(transDur, PLAYBACK_CUT_CAMERA_MAX_SEC), 0)
+        };
+      }
       applyClipCameraAtElapsed(chapter, elapsed);
       syncCameraFormFromStored(chapter);
       chapterNavLock.value = false;
@@ -10515,9 +11184,10 @@ export function useMovieEditor() {
   function sampleClipCameraPose(
     from: { position: number[]; target: number[]; fov: number },
     to: { position: number[]; target: number[]; fov: number },
-    t: number
+    t: number,
+    easeFn: (t: number) => number = easeInOutCubic
   ) {
-    const e = easeInOutCubic(Math.max(0, Math.min(1, t)));
+    const e = easeFn(Math.max(0, Math.min(1, t)));
     return {
       position: [
         lerpNum(from.position[0], to.position[0], e),
@@ -10628,8 +11298,33 @@ export function useMovieEditor() {
       target: to.target,
       fov: to.fov
     };
-    const { u } = clipCameraTransitionProgress(clip, elapsedSec);
-    const pose = sampleClipCameraPose(from, to, u);
+    const { u: naturalU } = clipCameraTransitionProgress(clip, elapsedSec);
+    let u = naturalU;
+    let useFastEase = false;
+    const anchor = clipCameraTransitionAnchor;
+    if (anchor) {
+      if (anchor.clipId !== clip.id || anchor.duration <= 1e-6) {
+        clipCameraTransitionAnchor = null;
+      } else {
+        const dur = Math.max(anchor.duration, 1e-4);
+        const anchoredU = Math.max(
+          0,
+          Math.min(1, (elapsedSec - anchor.startElapsed) / dur)
+        );
+        if (anchoredU < 1) {
+          u = anchoredU;
+          useFastEase = true;
+        } else if (naturalU < 1 - 1e-6) {
+          // 快速切镜已到目标机位；保持目标机位直到片段自然运镜也走完，
+          // 避免缩短过渡时长后回落到 naturalU 造成镜头倒跳。
+          u = 1;
+          useFastEase = true;
+        } else {
+          clipCameraTransitionAnchor = null;
+        }
+      }
+    }
+    const pose = sampleClipCameraPose(from, to, u, useFastEase ? easeOutCubic : easeInOutCubic);
 
     // 跟片段时钟采样，避免一次性 animCam 被章节运镜/OrbitControls 冲掉
     camTrans = null;
@@ -11106,6 +11801,7 @@ export function useMovieEditor() {
   }
 
   function updateSelectionHighlight() {
+    syncTransformControlsAttachment();
     if (!outlinePass) return;
     if (viewOnly.value || isPreviewMode.value) {
       outlinePass.selectedObjects = [];
@@ -11139,6 +11835,9 @@ export function useMovieEditor() {
     syncVisualOverlayTransforms(modelIds);
     if (selModelId.value && pivotHelpers.has(selModelId.value)) {
       updateActivePivotHelper(selModelId.value);
+    }
+    if (transformGizmoSpace.value === "local" && transformControlObject && !transformControls?.dragging) {
+      updateTransformGizmoProxyPose(transformControlObject);
     }
   }
 
@@ -11828,7 +12527,7 @@ export function useMovieEditor() {
       showSubtitle(subtitle);
       return;
     }
-    displaySubtitle.value = false;
+    hideSubtitle();
   }
 
   // ── Ticker ──
@@ -12382,45 +13081,118 @@ export function useMovieEditor() {
   let subIdx = 0;
   let subFull = "";
   let activeSubId: string | null = null;
+  let activeSubText = "";
+  let activeSubMode: Subtitle["displayMode"] = "fadeIn";
+  let activeSubStyleKey = "";
+
   function applySubtitleElementStyle(el: HTMLElement, s: Pick<Subtitle, "color" | "backgroundColor">) {
     el.style.color = s.color;
     el.style.backgroundColor = s.backgroundColor ?? SUBTITLE_DEFAULT_BACKGROUND;
   }
 
+  function subtitleStyleKey(s: Pick<Subtitle, "color" | "backgroundColor">) {
+    return `${s.color}|${s.backgroundColor ?? SUBTITLE_DEFAULT_BACKGROUND}`;
+  }
+
+  function hideSubtitle() {
+    if (activeSubId === null && !displaySubtitle.value) return;
+    if (subTimer) {
+      clearInterval(subTimer);
+      subTimer = null;
+    }
+    activeSubId = null;
+    activeSubText = "";
+    activeSubStyleKey = "";
+    displaySubtitle.value = false;
+    if (subEl.value) {
+      subEl.value.classList.remove("sub-fade");
+      subEl.value.textContent = "";
+    }
+  }
+
   function showSubtitle(s: Subtitle) {
     if (!subEl.value) return;
     const aid = s.id;
+    const isNew = aid !== activeSubId;
+    const modeChanged = isNew || activeSubMode !== s.displayMode;
+    const textChanged = activeSubText !== s.text;
+    const styleKey = subtitleStyleKey(s);
+    const styleChanged = activeSubStyleKey !== styleKey;
+    const wasHidden = !displaySubtitle.value;
     if (s.displayMode === "typewriter") {
-      if (aid !== activeSubId) {
+      if (modeChanged || textChanged) {
         clearInterval(subTimer);
+        subTimer = null;
         activeSubId = aid;
+        activeSubText = s.text;
+        activeSubMode = s.displayMode;
+        activeSubStyleKey = styleKey;
         subIdx = 0;
         subFull = s.text;
         subEl.value.textContent = "";
         applySubtitleElementStyle(subEl.value, s);
         displaySubtitle.value = true;
-        subTimer = setInterval(() => {
-          subIdx++;
-          if (subEl.value) subEl.value.textContent = subFull.slice(0, subIdx);
-          if (subIdx >= subFull.length) {
-            clearInterval(subTimer);
-            subTimer = null;
-          }
-        }, 80);
+        if (subFull.length) {
+          subTimer = setInterval(() => {
+            subIdx++;
+            if (subEl.value) subEl.value.textContent = subFull.slice(0, subIdx);
+            if (subIdx >= subFull.length) {
+              clearInterval(subTimer);
+              subTimer = null;
+            }
+          }, 80);
+        }
+      } else {
+        if (styleChanged) {
+          activeSubStyleKey = styleKey;
+          applySubtitleElementStyle(subEl.value, s);
+        }
+        if (wasHidden) displaySubtitle.value = true;
       }
     } else {
-      if (aid !== activeSubId) {
+      if (modeChanged || textChanged || styleChanged || wasHidden) {
+        const replayFade = isNew || modeChanged || wasHidden;
         clearInterval(subTimer);
+        subTimer = null;
         activeSubId = aid;
+        activeSubText = s.text;
+        activeSubMode = s.displayMode;
+        activeSubStyleKey = styleKey;
         subEl.value.textContent = s.text;
         applySubtitleElementStyle(subEl.value, s);
         displaySubtitle.value = true;
-        subEl.value.classList.remove("sub-fade");
-        void subEl.value.offsetWidth;
-        subEl.value.classList.add("sub-fade");
+        if (replayFade) {
+          subEl.value.classList.remove("sub-fade");
+          void subEl.value.offsetWidth;
+          subEl.value.classList.add("sub-fade");
+        }
       }
     }
   }
+
+  // 暂停编辑字幕（颜色/文本/时间/作用域变化）时也要立即刷新当前画面上的字幕
+  watch(
+    () =>
+      `${subtitles.value
+        .map(s =>
+          [
+            s.id,
+            s.parentNodeId,
+            s.startTime,
+            s.endTime,
+            s.text,
+            s.color,
+            s.backgroundColor ?? "",
+            s.displayMode
+          ].join("\u0001")
+        )
+        .join("\u0002")}|${selectedChapterId.value ?? ""}|${activeVideoId.value ?? ""}`,
+    () => {
+      const v = videoEl.value;
+      if (v && v.readyState > 0) syncChapterSubtitle(v);
+    },
+    { flush: "post" }
+  );
 
   // ── Actions ──
   const { fmt, pct, fillScale, chapterFillPct, chapterSegmentFlex, chapterSegmentStyle } = createTimelineHelpers(
@@ -12651,6 +13423,18 @@ export function useMovieEditor() {
     return !!(video.getAttribute("src") || video.currentSrc);
   }
 
+  /** 视频替换/移除时清空该视频共用的视频框布局，回到默认尺寸和位置 */
+  function resetVideoPipLayout(video: SceneVideoNode) {
+    video.videoDisplayWidth = 0;
+    delete video.videoDisplayWidthRatio;
+    delete video.videoDisplayLeft;
+    delete video.videoDisplayTop;
+    delete video.videoDisplayXRatio;
+    delete video.videoDisplayYRatio;
+    delete video.videoDisplayViewportWidth;
+    delete video.videoDisplayViewportHeight;
+  }
+
   function removeVideo() {
     ElMessageBox.confirm("移除视频将清除所有节点数据和已导入的模型", "警告", { type: "warning" })
       .then(() => {
@@ -12662,7 +13446,7 @@ export function useMovieEditor() {
             video.videoDuration = 0;
             video.videoWidth = 0;
             video.videoHeight = 0;
-            video.videoDisplayWidth = 0;
+            resetVideoPipLayout(video);
             currProj.value.nodes = currProj.value.nodes.filter(
               n => !(n.type === "animation" && n.parentId === video.id)
             );
@@ -13171,11 +13955,77 @@ export function useMovieEditor() {
     return src.map(n => roundAnimNum(n)) as [number, number, number];
   }
 
+  function clipCompareNum(n: any, fallback = 0): number {
+    const v = typeof n === "number" ? n : Number(n);
+    if (!Number.isFinite(v)) return fallback;
+    return Math.round(v * 1e4) / 1e4;
+  }
+
+  function clipCompareVec3(arr: any, fallback: number[] = [0, 0, 0]): number[] {
+    const src = Array.isArray(arr) ? arr : fallback;
+    return [0, 1, 2].map(i => clipCompareNum(src[i], fallback[i] ?? 0));
+  }
+
+  function clipVisualEquivalent(
+    a?: Partial<ClipVisualState> | null,
+    b?: Partial<ClipVisualState> | null
+  ): boolean {
+    const va = serializeClipVisual(a);
+    const vb = serializeClipVisual(b);
+    return (
+      va.visible === vb.visible &&
+      va.outline === vb.outline &&
+      va.wireframe === vb.wireframe &&
+      va.highlight === vb.highlight &&
+      va.outlineColor === vb.outlineColor &&
+      va.wireframeColor === vb.wireframeColor &&
+      va.modelHighlightColor === vb.modelHighlightColor &&
+      (va.intro || "") === (vb.intro || "")
+    );
+  }
+
+  /**
+   * 片段目标内容签名：点击切换模型时用于判断目标是否真的被修改。
+   * 只做纯读取，不得触发 store/clip.targets 的响应式写入。
+   */
+  function clipTargetSignature(target: AnimationClipTarget, nodeIdOverride?: string | null): string {
+    const vis = serializeClipVisual(target.clipVisual);
+    return JSON.stringify({
+      modelId: target.modelId,
+      nodeId: nodeIdOverride !== undefined ? nodeIdOverride : (target.nodeId ?? null),
+      easing: target.easing || "easeInOut",
+      pivot: target.pivot || "center",
+      pauseTime: clipCompareNum(target.pauseTime, 0),
+      animTime: clipCompareNum(target.animTime, DEFAULT_CLIP_ANIM_TIME),
+      startPos: clipCompareVec3(target.startPos),
+      endPos: clipCompareVec3(target.endPos),
+      startScale: clipCompareNum(target.startScale, 1),
+      endScale: clipCompareNum(target.endScale, 1),
+      startRot: clipCompareVec3(target.startRot),
+      endRot: clipCompareVec3(target.endRot),
+      clipVisual: vis
+    });
+  }
+
+  function clipTargetsEquivalent(
+    a: AnimationClipTarget | null | undefined,
+    b: AnimationClipTarget,
+    nodeIdA?: string | null,
+    nodeIdB?: string | null
+  ): boolean {
+    if (!a || !b) return false;
+    return clipTargetSignature(a, nodeIdA) === clipTargetSignature(b, nodeIdB);
+  }
+
   function healClipTargetRelativeTransforms(target: AnimationClipTarget) {
     const obj = getTransformTarget(target.modelId, target.nodeId ?? null);
     if (!obj || !usesRelativeAnimRotation(obj)) return;
-    target.startPos = healCorruptedRelativeAnimPos(obj, target.startPos);
-    target.endPos = healCorruptedRelativeAnimPos(obj, target.endPos);
+    const nextStart = healCorruptedRelativeAnimPos(obj, target.startPos);
+    const nextEnd = healCorruptedRelativeAnimPos(obj, target.endPos);
+    if (!clipTargetsEquivalent({ ...target, startPos: nextStart, endPos: nextEnd } as any, target)) {
+      target.startPos = nextStart;
+      target.endPos = nextEnd;
+    }
   }
 
   function healLiveSegmentRelativeTransforms(
@@ -13185,8 +14035,14 @@ export function useMovieEditor() {
   ) {
     const obj = getTransformTarget(model.id, nodeId);
     if (!obj || !usesRelativeAnimRotation(obj) || !seg) return;
-    seg.startPos = healCorruptedRelativeAnimPos(obj, seg.startPos);
-    seg.endPos = healCorruptedRelativeAnimPos(obj, seg.endPos);
+    const nextStart = healCorruptedRelativeAnimPos(obj, seg.startPos);
+    const nextEnd = healCorruptedRelativeAnimPos(obj, seg.endPos);
+    const curStart = clipCompareVec3(seg.startPos);
+    const curEnd = clipCompareVec3(seg.endPos);
+    const nextStartR = clipCompareVec3(nextStart);
+    const nextEndR = clipCompareVec3(nextEnd);
+    if (curStart.some((v, i) => v !== nextStartR[i])) seg.startPos = nextStart;
+    if (curEnd.some((v, i) => v !== nextEndR[i])) seg.endPos = nextEnd;
   }
 
   function normalizeStoredAnimPosForEditor(obj: THREE.Object3D | null, pos: number[]): number[] {
@@ -13537,17 +14393,20 @@ export function useMovieEditor() {
         wrote = true;
       } else if (hasEdits || animDirty.value) {
         const target = liveSegmentToTarget(modelId, nodeId, animSegments[0]);
-        if (idx >= 0) {
-          clip.targets[idx] = target;
-        } else {
-          clip.targets.push(target);
+        const unchanged = idx >= 0 && clipTargetsEquivalent(clip.targets[idx], target, nodeId, nodeId);
+        if (!unchanged) {
+          if (idx >= 0) {
+            clip.targets[idx] = target;
+          } else {
+            clip.targets.push(target);
+          }
+          wrote = true;
+          clipDraftTargetKey.value = null;
+          if (!activeClipTargetKeys.value.includes(key)) {
+            activeClipTargetKeys.value = [...activeClipTargetKeys.value, key];
+          }
+          activeClipTargetKey.value = key;
         }
-        wrote = true;
-        clipDraftTargetKey.value = null;
-        if (!activeClipTargetKeys.value.includes(key)) {
-          activeClipTargetKeys.value = [...activeClipTargetKeys.value, key];
-        }
-        activeClipTargetKey.value = key;
       }
     }
 
@@ -14022,14 +14881,18 @@ export function useMovieEditor() {
         }
       }
     } else {
+      // 逐目标 heal 各自要做一次整树查找（getTransformTarget → collectObjectsForNodeId 是 O(层级树)）。
+      // 大体量片段 targets×树 会阻塞主线程（实测单次可达 1s+）；与 resyncChapterClipsProjection
+      // 一致：超过阈值跳过逐目标 heal，播放/保存写回时仍会 absolutize。
+      const healPerTarget = clip.targets.length < CLIP_HEAVY_TARGET_THRESHOLD;
       for (const t of clip.targets) {
         const key = normalizeClipNodeKey(t.modelId, t.nodeId ?? null);
         const model = models.value.find(m => m.id === t.modelId);
         if (!model) continue;
-        healClipTargetRelativeTransforms(t);
+        if (healPerTarget) healClipTargetRelativeTransforms(t);
         const useLive = !!(primaryKey && key === primaryKey && liveSegRef);
         const seg = useLive ? liveSegRef : targetAsLiveSeg(clip, t);
-        if (!useLive) healLiveSegmentRelativeTransforms(model, t.nodeId ?? null, seg);
+        if (!useLive && healPerTarget) healLiveSegmentRelativeTransforms(model, t.nodeId ?? null, seg);
         const vis = useLive
           ? ensureSegClipVisual(liveSegRef)
           : serializeClipVisual(t.clipVisual ?? createDefaultClipVisual());
@@ -14091,7 +14954,9 @@ export function useMovieEditor() {
 
     // 先确保 live 段外观与开关一致，避免主目标回写旧值
     if (animSegments[0]) {
-      animSegments[0].clipVisual = cloneClipVisual(vis);
+      if (!clipVisualEquivalent(animSegments[0].clipVisual, vis)) {
+        animSegments[0].clipVisual = cloneClipVisual(vis);
+      }
       ensureSegClipVisual(animSegments[0]);
     }
 
@@ -14120,12 +14985,15 @@ export function useMovieEditor() {
       if (idx != null && idx >= 0) {
         const cur = clip.targets[idx];
         if (isPrimary && animSegments[0]) {
-          clip.targets[idx] = liveSegmentToTarget(modelId, nodeId, animSegments[0]);
-          clip.targets[idx].nodeId = nodeId;
-          clip.targets[idx].clipVisual = cloneClipVisual(vis);
+          const nextTarget = liveSegmentToTarget(modelId, nodeId, animSegments[0]);
+          nextTarget.nodeId = nodeId;
+          nextTarget.clipVisual = cloneClipVisual(vis);
+          if (!clipTargetsEquivalent(cur, nextTarget, nodeId, nodeId)) {
+            clip.targets[idx] = nextTarget;
+          }
         } else {
-          cur.nodeId = nodeId;
-          cur.clipVisual = cloneClipVisual(vis);
+          if (cur.nodeId !== nodeId) cur.nodeId = nodeId;
+          if (!clipVisualEquivalent(cur.clipVisual, vis)) cur.clipVisual = cloneClipVisual(vis);
         }
       } else if (isPrimary && animSegments[0]) {
         const t = liveSegmentToTarget(modelId, nodeId, animSegments[0]);
@@ -14172,7 +15040,7 @@ export function useMovieEditor() {
     }
 
     if (membershipChanged) dedupeClipTargets(clip);
-    clipDraftTargetKey.value = null;
+    if (clipDraftTargetKey.value !== null) clipDraftTargetKey.value = null;
     if (membershipChanged) {
       activeClipTargetKeys.value = [...selectedKeySet];
       bumpAnimClipListRevision();
@@ -14295,6 +15163,10 @@ export function useMovieEditor() {
       }
     }
     clipDraftTargetKey.value = null;
+    if (transformGizmoDragging.value) {
+      pendingClipListRevisionBump = true;
+      return;
+    }
     if (!heavy) bumpAnimClipListRevision();
     else rebuildActiveClipEditedKeySet();
   }
@@ -14322,8 +15194,11 @@ export function useMovieEditor() {
       const idx = targetIndex.get(normKey) ?? -1;
       if (normKey === primaryKey) {
         const target = liveSegmentToTarget(modelId, nodeId, animSegments[0]);
-        if (idx >= 0) clip.targets[idx] = target;
-        else {
+        if (idx >= 0) {
+          if (!clipTargetsEquivalent(clip.targets[idx], target, nodeId, nodeId)) {
+            clip.targets[idx] = target;
+          }
+        } else {
           clip.targets.push(target);
           targetIndex.set(normKey, clip.targets.length - 1);
           membershipChanged = true;
@@ -14719,9 +15594,13 @@ export function useMovieEditor() {
       next.push(primaryKey);
       seen.add(primaryKey);
     }
-    activeClipTargetKeys.value = next;
-    activeClipTargetKey.value = primaryKey;
-    rebuildActiveClipSelectedKeySet(seen);
+    const prevKeys = activeClipTargetKeys.value;
+    const sameKeys =
+      prevKeys.length === next.length && prevKeys.every((k, i) => k === next[i]);
+    const samePrimary = activeClipTargetKey.value === primaryKey;
+    if (!sameKeys) activeClipTargetKeys.value = next;
+    if (!samePrimary) activeClipTargetKey.value = primaryKey;
+    if (!sameKeys || !samePrimary) rebuildActiveClipSelectedKeySet(seen);
   }
 
   function rebuildActiveClipSelectedKeySet(base?: Set<string>) {
@@ -14853,19 +15732,21 @@ export function useMovieEditor() {
     const model = models.value.find(m => m.id === target.modelId);
     if (!model) return;
     const nodeId = resolveClipTargetNodeId(target.modelId, target.nodeId ?? null);
-    // 规范化落盘 nodeId，避免再次查找失败
-    target.nodeId = nodeId;
+    // 规范化落盘 nodeId，避免再次查找失败；值未变化时不写响应式字段
+    if (target.nodeId !== nodeId) target.nodeId = nodeId;
     healClipTargetRelativeTransforms(target);
-    if (!target.clipVisual) target.clipVisual = createDefaultClipVisual();
-    else target.clipVisual = createDefaultClipVisual(target.clipVisual);
+    const normalizedVisual = createDefaultClipVisual(target.clipVisual);
+    if (!target.clipVisual || !clipVisualEquivalent(target.clipVisual, normalizedVisual)) {
+      target.clipVisual = createDefaultClipVisual(normalizedVisual);
+    }
 
     const key = normalizeClipNodeKey(target.modelId, nodeId);
     // 不在此处清空多选；仅更新主焦点，keys 由调用方 setClipTargetSelection 决定
-    activeClipTargetKey.value = key;
+    if (activeClipTargetKey.value !== key) activeClipTargetKey.value = key;
     if (!activeClipTargetKeys.value.includes(key)) {
       activeClipTargetKeys.value = [...activeClipTargetKeys.value, key];
     }
-    clipDraftTargetKey.value = null;
+    if (clipDraftTargetKey.value !== null) clipDraftTargetKey.value = null;
     selectModel(model, {
       focusCamera: opts?.focusCamera ?? false,
       nodeId,
@@ -14875,7 +15756,7 @@ export function useMovieEditor() {
     const seg = targetToLiveSegment(clip, target);
     healLiveSegmentRelativeTransforms(model, nodeId, seg);
     // 强制保留目标外观（含 visible:false），防止 map 链路丢失
-    seg.clipVisual = createDefaultClipVisual(target.clipVisual);
+    seg.clipVisual = createDefaultClipVisual(normalizedVisual);
     animSegments.splice(0, animSegments.length, seg);
     annotateSegmentsAbsoluteTimes(animSegments);
     bindAnimSegmentsToSelection(target.modelId, nodeId, selectedChapterId.value);
@@ -15550,7 +16431,8 @@ export function useMovieEditor() {
     });
     clips.push(clip);
     rebuildClipAbsoluteTimes(clips);
-    invalidateChapterAnimTargetsCache(ch.id);
+    // 片段变了：连预取池一起丢掉，避免播放/预览复用删除前的旧片段时间窗
+    invalidateChapterAnimTargetsCache(ch.id, { dropPooled: true });
     animDirty.value = true;
     bumpAnimClipListRevision();
     selectAnimationClip(clip.id);
@@ -15567,10 +16449,15 @@ export function useMovieEditor() {
     const idx = ch.clips.findIndex(c => c.id === clipId);
     if (idx < 0) return;
     const removed = ch.clips[idx];
+    const removedStart = roundAnimNum(removed.start ?? 0);
+    const removedEnd = roundAnimNum(Math.max(removedStart, removed.end ?? removedStart));
+    const removedDuration = roundAnimNum(removedEnd - removedStart);
     const removedKeys = (removed.targets || []).map(t =>
       normalizeClipNodeKey(t.modelId, t.nodeId ?? null)
     );
     ch.clips.splice(idx, 1);
+    // 合上被删片段的时间窗：剩余片段按原顺序紧跟播放，不留下无人接管的空档
+    compactClipsAfterRemoval(ch.clips, idx, removedDuration);
     rebuildClipAbsoluteTimes(ch.clips);
     for (const key of removedKeys) {
       const { modelId, nodeId } = parseClipTargetKey(key);
@@ -15585,6 +16472,8 @@ export function useMovieEditor() {
     }
     animDirty.value = true;
     bumpAnimClipListRevision();
+    // 片段变了：连预取池一起丢掉，避免播放/预览复用删除前的旧片段时间窗
+    invalidateChapterAnimTargetsCache(ch.id, { dropPooled: true });
     if (activeAnimClipId.value) selectAnimationClip(activeAnimClipId.value);
     else syncActiveClipViewportPreview({ mode: "end", light: true });
     toastShow("已移除片段");
@@ -15952,6 +16841,11 @@ export function useMovieEditor() {
     rebuildClipAbsoluteTimes(clips);
     const fromElapsed = Math.max(0, opts?.fromElapsed ?? 0);
     const maxDurHint = Math.max(0.1, getClipsTotalDuration(clips));
+    // 播放真正开始要等 rAF×2 里重建缓存；但主循环 animate 下一帧就会按 wallclock 状态采样，
+    // 若此刻仍沿用上一次预览残留的 start/maxDur，会立刻算出 elapsed≥maxDur 并当场收尾，
+    // 表现为「点播放没反应 / 从中间跳着播」。这里先把时钟字段初始化成合法初值。
+    chAnimWallclockStart = performance.now() - fromElapsed * 1000;
+    chAnimWallclockMaxDur = maxDurHint;
     totalPlaying.value = true;
     totalProgress.value = fromElapsed > 0 ? fromElapsed / maxDurHint : 0;
     clipPlayElapsed.value = fromElapsed;
@@ -16630,6 +17524,12 @@ export function useMovieEditor() {
   }
 
   function bumpAnimSegmentRevision() {
+    // 坐标轴拖动期间合并到松手后统一刷新，避免每帧触发动画面板 watcher / 重算基线
+    if (transformGizmoDragging.value) {
+      pendingAnimSegmentRevisionBump = true;
+      return;
+    }
+    pendingAnimSegmentRevisionBump = false;
     animSegmentRevision.value++;
   }
   function focusSegTransform(seg: any, mode: "start" | "end") {
@@ -16654,8 +17554,14 @@ export function useMovieEditor() {
       });
       updateActivePivotHelper(selModel.value.id);
     }
+    syncTransformControlsAttachment();
   }
   function calcObjectLocalBBox(object: THREE.Object3D): THREE.Box3 {
+    const cache = transformGizmoDragBBoxCache;
+    if (cache) {
+      const cached = cache.get(object);
+      if (cached) return cached;
+    }
     const box = new THREE.Box3();
     const temp = new THREE.Vector3();
     const relMatrix = new THREE.Matrix4();
@@ -16680,6 +17586,7 @@ export function useMovieEditor() {
         }
       }
     });
+    if (cache) cache.set(object, box);
     return box;
   }
 
@@ -16859,6 +17766,8 @@ export function useMovieEditor() {
   }
   let liveClipCommitRaf: number | null = null;
   function scheduleLiveClipBatch() {
+    // 坐标轴拖动中不逐帧提交片段/重建列表，松手时由 finalizeTransformGizmoDrag 统一提交
+    if (transformGizmoDragging.value) return;
     if (liveClipCommitRaf !== null) return;
     const chapterId = selectedChapterId.value;
     const clipId = activeAnimClipId.value;
@@ -16906,6 +17815,9 @@ export function useMovieEditor() {
     applyAnimSegmentTransformToMesh(m, selModelNodeId.value, seg, mode);
     clipMultiTransformSnap = after;
     updateActivePivotHelper(m.id);
+    if (transformGizmoSpace.value === "local" && !transformGizmoDragging.value && transformControlObject) {
+      updateTransformGizmoProxyPose(transformControlObject);
+    }
     animDirty.value = true;
 
     if (activeAnimClipId.value && !clipAutoCommitSuppressed) {
@@ -17807,12 +18719,25 @@ export function useMovieEditor() {
     const video = videoEl.value;
     if (!video) return;
     if (editorUserWantsPaused) keepPlaying = false;
+    // 延迟 seek 期间 3D 墙钟仍在走；直接把视频 seek 对齐到当前墙钟，
+    // 可避免 seek 落地后视频天然落后 50–150ms、触发后续降速追赶。
+    let seekTarget = target;
+    if (keepPlaying) {
+      const live = peekPlayThroughTime();
+      if (live != null && Number.isFinite(live) && live > seekTarget) {
+        const pinnedChapter = chapterPlayTarget.value;
+        const cap = pinnedChapter
+          ? Math.max(seekTarget, chapterLastFrameTime(pinnedChapter))
+          : seekTarget;
+        seekTarget = Math.min(live, cap);
+      }
+    }
     const mediaDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
     const storedDur = Number(duration.value) || 0;
     const reloading = video.dataset.editorReloading === "1";
     const durationStale =
       mediaDur > 0 &&
-      target > mediaDur + 0.25 &&
+      seekTarget > mediaDur + 0.25 &&
       (reloading || storedDur > mediaDur + 0.25 || video.readyState < HTMLMediaElement.HAVE_METADATA);
     pinPlaybackSeekTarget(target, video);
     if (durationStale || (reloading && video.readyState < HTMLMediaElement.HAVE_METADATA)) {
@@ -17822,8 +18747,8 @@ export function useMovieEditor() {
       }
       return;
     }
-    const t = clampVideoTime(target, video);
-    if (Math.abs(t - target) > 0.25) {
+    const t = clampVideoTime(seekTarget, video);
+    if (Math.abs(t - seekTarget) > 0.25) {
       pinPlaybackSeekTarget(target, video);
       if (keepPlaying) {
         isPlaying.value = true;
@@ -18072,20 +18997,17 @@ export function useMovieEditor() {
       elapsed
     });
     markPlaybackAppliedChapter(ch);
-    // 展示/预览：切章后马上还会 applyChapterCameraForNav；这里同步 composer.render
-    // 会在旧镜头下白画一帧 GTAO（30–50ms+），叠进点击 longtask。只标脏，与运镜同帧出画。
-    if (!viewOnly.value && !isPreviewMode.value) {
-      renderViewportFrame();
-    } else {
-      requestViewportRender();
-    }
+    // 切章后马上还会 applyChapterCameraForNav 更新镜头；这里同步 composer.render
+    // 会用「旧镜头 + 新姿态/新显隐」白画一帧（GTAO 还需 30–50ms+，叠进点击 longtask，
+    // 进度条点击中段时表现为先闪旧机位一帧再瞬移）。统一只标脏，下一帧带着新镜头一次出画。
+    requestViewportRender();
     enqueueChapterCachePrefetch(ch.parentId);
   }
 
   function cutPlaybackToTime(
     timelineTime: number,
     chapter?: Chapter | null,
-    options?: { keepPlaying?: boolean }
+    options?: { keepPlaying?: boolean; cameraElapsed?: number }
   ) {
     const cutStartedAt = performance.now();
     requestViewportRender();
@@ -18172,17 +19094,51 @@ export function useMovieEditor() {
       editPlaybackSyncChapterId = ch.id;
       editPlaybackSyncElapsed = Math.max(0, timelineTime - ch.startTime);
       editPlaybackCameraChapterId = ch.id;
+
+      // 先提交选中 / 时钟 / 暂停运镜，再做整树显隐+外观+渲染的重活。
+      // 否则高亮要等重活跑完才上屏（用例 2 的 ≤100ms），运镜也要等重活跑完才启动
+      // （用例 86 的 ≤80ms）。重活并不参与确定选中章与目标镜头，前置是安全的。
+      selectedNodeId.value = ch.id;
+      selectedChapterId.value = ch.id;
+      playingIdx.value = resolved?.idx ?? getTimelineChapterIndex(ch);
+      lastVideoPlaybackSyncTime = timelineTime;
+      currentTime.value = timelineTime;
+      if (!keepPlaying) {
+        const pauseCameraElapsed =
+          typeof options?.cameraElapsed === "number" ? options.cameraElapsed : undefined;
+        applyChapterCameraForNav(ch, "pauseSwitch", pauseCameraElapsed);
+        bumpPlaybackUiRevision();
+      }
+
       const hadCache = playbackCacheByChapterId.has(ch.id);
-      applyInteractiveChapterVisual(ch, timelineTime, { skipCamera: true, keepPlaying });
+      // 编辑页暂停切章：整树显隐 + 外观 + 描边是 100ms 级重活。若在点击 handler 里同步跑，
+      // Vue 的 DOM 补丁（微任务）必须等它结束，列表高亮就上不了 100ms 内的屏（用例 2）。
+      // 这里把重活推到下一帧渲染前（rAF 里也在本帧 draw 之前），高亮先出、重活随后，
+      // 仍远早于运镜落地。展示/预览与播放热路径保持同步执行，行为不变。
+      const deferEditPauseVisual =
+        !presentation && !keepPlaying && !viewOnly.value && !isPreviewMode.value;
+      if (deferEditPauseVisual) {
+        const runDeferredVisual = () => {
+          // 只按「此刻是否仍选中本章」判定：这是语义正确性条件。
+          // 不用递增代次守卫——同步重套（如 onVideoPause）会按起始帧覆盖姿态，
+          // 此时更需要本任务把姿态拉回目标时刻，代次守卫反而会把它误丢。
+          if (selectedChapterId.value !== ch.id) return;
+          applyInteractiveChapterVisual(ch, timelineTime, { skipCamera: true, keepPlaying });
+        };
+        if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+          window.requestAnimationFrame(runDeferredVisual);
+        } else {
+          setTimeout(runDeferredVisual, 0);
+        }
+      } else {
+        applyInteractiveChapterVisual(ch, timelineTime, { skipCamera: true, keepPlaying });
+      }
       if (ch.parentId) {
         const parentVideo = getNodeById(nodes.value, ch.parentId);
         if (parentVideo && isVideoNode(parentVideo) && parentVideo.videoSrc) {
           ensureVideoBound(parentVideo);
         }
       }
-      selectedNodeId.value = ch.id;
-      selectedChapterId.value = ch.id;
-      playingIdx.value = resolved?.idx ?? getTimelineChapterIndex(ch);
       if (presentation) {
         const nav = resolvePresentationNavChapter(ch);
         Object.assign(presentationPlaybackSession, {
@@ -18197,11 +19153,7 @@ export function useMovieEditor() {
         });
         syncPresentationUiFromChapter(nav, timelineTime);
       }
-      lastVideoPlaybackSyncTime = timelineTime;
-      currentTime.value = timelineTime;
-      if (!keepPlaying) {
-        applyChapterCameraForNav(ch, "pauseSwitch");
-      } else {
+      if (keepPlaying) {
         const elapsedAtCut = Math.max(0, timelineTime - (Number(ch.startTime) || 0));
         // 播放切章一律走章节运镜，落地后再由片段运镜接管。
         // 若有 clip.camera 就瞬时 snap，会和章节运镜抢镜头，看起来运镜乱套。
@@ -18917,12 +19869,12 @@ export function useMovieEditor() {
       targetTime = chapterLastFrameTime(playable || navChapter);
     } else {
       targetTime = seekTime ?? navChapter.startTime;
-      if (presentation) {
-        targetTime = Math.max(
-          navChapter.startTime,
-          Math.min(targetTime, chapterLastFrameTime(navChapter))
-        );
-      }
+      // 段内点击（尤其点到段尾 1–2px）必须夹在本段内：endTime 会被区间判定算成下一章，
+      // 出现「点 A 段，高亮/章名/uiChapterId 却是 B 段」。展示态原本就这么夹，这里对齐。
+      targetTime = Math.max(
+        navChapter.startTime,
+        Math.min(targetTime, chapterLastFrameTime(navChapter))
+      );
     }
     cutPlaybackToTime(targetTime, ch, { keepPlaying: wasPlaying });
   }
@@ -19025,7 +19977,7 @@ export function useMovieEditor() {
     activeVideoId.value = null;
     videoOnlyMode.value = false;
     showVideoPip.value = false;
-    displaySubtitle.value = false;
+    hideSubtitle();
     clearVideoElementSrc({ silent: true });
     selectionEditDrafts.clear();
     editPlaybackSyncChapterId = null;
@@ -19287,6 +20239,7 @@ export function useMovieEditor() {
     presentationUiChapterId.value = remap(presentationUiChapterId.value);
     editPlaybackSyncChapterId = remap(editPlaybackSyncChapterId);
     lastSyncedModelFormChapterId = remap(lastSyncedModelFormChapterId);
+    lastSelectionFormSyncKey = "";
     if (selectionEditDrafts.size) {
       const remapped = new Map<string, SelectionEditDraft>();
       for (const [key, draft] of selectionEditDrafts.entries()) {
@@ -19586,6 +20539,8 @@ export function useMovieEditor() {
           : [];
       }
       ensureProjectNodes(proj);
+      // 视频框布局统一归属 video 节点：旧数据动画上的布局提升到所属视频并清理
+      normalizeVideoPipLayoutToVideoNodes(proj.nodes);
       useSceneNodeStore().syncCounterFromNodes(proj.nodes);
       let clearedStaleBlobVideo = false;
       for (const node of proj.nodes) {
@@ -19622,6 +20577,7 @@ export function useMovieEditor() {
             parentNodeId: sub.parentNodeId || proj.nodes.find(n => n.type === "video")?.id || ""
           }))
         : [];
+      syncSubtitleIdsAndCounter(proj.subtitles);
       proj.models = [];
 
       const loadedAssetKeys = new Set<string>();
@@ -20198,6 +21154,7 @@ export function useMovieEditor() {
       chapterNavLock.value = false;
     }
     lastSyncedModelFormChapterId = null;
+    lastSelectionFormSyncKey = "";
     if (!options?.skipVisualApply) {
       applyChapterVisualStateForNav(chapter, previewAnimation, options?.visualElapsed);
       syncModelSelectionForChapter(chapter);
@@ -20908,6 +21865,7 @@ export function useMovieEditor() {
 
   function resetModelFormDefaults() {
     applyModelConfigToEditor(createDefaultModelConfig());
+    lastSelectionFormSyncKey = "";
   }
 
   function getActiveChapter(): Chapter | null {
@@ -20940,9 +21898,11 @@ export function useMovieEditor() {
 
   function syncModelForm(ch?: Chapter | null) {
     const model = selModel.value;
+    const selectionSyncKey = `${selectedChapterId.value ?? ""}|${selModelId.value ?? ""}|${selModelNodeId.value ?? ""}`;
     if (!model) {
       resetModelFormDefaults();
       modelFormRevision.value++;
+      lastSelectionFormSyncKey = selectionSyncKey;
       return;
     }
 
@@ -20957,6 +21917,7 @@ export function useMovieEditor() {
       editingSeg.value = null;
       mAni.value = false;
       modelFormRevision.value++;
+      lastSelectionFormSyncKey = selectionSyncKey;
       return;
     }
 
@@ -20979,26 +21940,14 @@ export function useMovieEditor() {
       );
       applyModelConfigToEditor(cfg, { skipAnimSegments: true });
       modelFormRevision.value++;
+      lastSelectionFormSyncKey = selectionSyncKey;
+      syncTransformControlsAttachment();
       return;
     }
 
-    // 章节切换时 mesh 已在 applyChapterEditorVisualState 中统一刷新，此处只加载表单
-    if (!chapterChanged) {
-      if (isEditVideoMeshSyncActive()) {
-        // 播放跟视频时：按 elapsed 刷整章，切选中不得套 start/end 预览
-        applyChapterMeshFromCurrentVideo(activeChapter);
-      } else if (!chapterModelHasEdits(activeChapter, model.id)) {
-        resetModelTreeToDefault(model);
-      } else {
-        // 与播放按钮同一套起始帧，避免 applyAnimSegmentTransformToMesh 相对坐标偏差
-        applyChapterModelState(activeChapter, 0, {
-          skipOutlineRebuild: false,
-          skipOverlaySync: false,
-          forceElapsed: 0
-        });
-      }
-    }
-
+    // 章节切换时 mesh 已在 applyChapterEditorVisualState 中统一刷新，此处只加载表单。
+    // 同章节切选中不再提前整章刷一遍：下方表单加载后本就会统一刷新一次，重复整章重建
+    // 会堵住点击栈，坐标轴要等整章 rebuild 完才切到新模型。
     const { cfg, fromSession } = resolveEditorConfigForSelection(
       activeChapter,
       model,
@@ -21022,7 +21971,8 @@ export function useMovieEditor() {
     }
 
     // 表单加载后再统一刷新 mesh，避免首次切节点时 UI/3D 短暂不一致
-    if (isEditVideoMeshSyncActive()) {
+    const videoMeshSync = isEditVideoMeshSyncActive();
+    if (videoMeshSync) {
       applyChapterMeshFromCurrentVideo(activeChapter);
     } else if (chapterModelHasEdits(activeChapter, model.id)) {
       flushChapterSessionsToConfigs(activeChapter);
@@ -21052,12 +22002,23 @@ export function useMovieEditor() {
     invalidatePickMeshCache();
     syncTransformVisualOverlays();
 
-    // 章节默认可见性会把「片段内隐藏」冲掉；切选后必须再套一层当前片段外观
-    if (activeAnimClipId.value && !viewOnly.value && !isPreviewMode.value) {
+    // 章节默认可见性会把「片段内隐藏」冲掉；切选后必须再套一层当前片段外观。
+    // 但播放跟视频 / 章节墙钟推进时，姿态与外观由时钟每步驱动：此处全量重投影会把整片段
+    // 拉回 start/end 帧与时钟抢姿态（画面闪一下），并按 targets×层级树 阻塞主线程
+    // （大 GLB 实测单次 1000ms+，表现为整页点不动）。播放中只同步表单与选中高亮。
+    const playbackDrivesMesh = videoMeshSync || !!chAnimWallclock || totalPlaying.value;
+    if (
+      activeAnimClipId.value &&
+      !viewOnly.value &&
+      !isPreviewMode.value &&
+      !playbackDrivesMesh
+    ) {
       syncActiveClipViewportPreview({ mode: editingSegMode.value || "start" });
     }
 
+    lastSelectionFormSyncKey = selectionSyncKey;
     modelFormRevision.value++;
+    syncTransformControlsAttachment();
   }
 
   // 模型配置改为“按节点手动添加”，不再在新节点里自动为所有模型创建默认配置
@@ -21079,7 +22040,7 @@ export function useMovieEditor() {
         video.videoDuration = 0;
         video.videoWidth = 0;
         video.videoHeight = 0;
-        video.videoDisplayWidth = 0;
+        resetVideoPipLayout(video);
       }
     }
     selectedChapterId.value = null;
@@ -21389,8 +22350,42 @@ export function useMovieEditor() {
           /* ignore */
         }
       }
+      // 墙钟播放（未绑定视频）走的是 clipPlayElapsed，currentTime 不推进，需先取值再用
+      const wallElapsedBeforeStop = chAnimWallclock && totalPlaying.value
+        ? Number(clipPlayElapsed.value) || 0
+        : null;
       stopChapterAnimation();
       applyChapterEditorVisualState(ch);
+      // applyChapterEditorVisualState 会按起始帧重套姿态。停止语义是「停在当时时刻」
+      // （用例 30），所以再用当前时钟覆盖一次姿态/显隐，不能回到段首或 bindPose。
+      const chStart = Number(ch.startTime) || 0;
+      const stopTime = Math.max(
+        chStart,
+        Math.min(
+          Number.isFinite(currentTime.value) ? Number(currentTime.value) : chapterLastFrameTime(ch),
+          chapterLastFrameTime(ch)
+        )
+      );
+      const stopElapsed =
+        wallElapsedBeforeStop != null
+          ? Math.max(0, wallElapsedBeforeStop)
+          : Math.max(0, stopTime - chStart);
+      if (wallElapsedBeforeStop == null) currentTime.value = stopTime;
+      if (stopElapsed > 1e-4) {
+        if (ch.clips?.length && ensureClipPlaybackCache(ch)) {
+          // 片段章：按墙钟 elapsed 采样全部 clip 的位姿与片段外观
+          applyChapterPoseOnlyAtElapsed(ch, stopElapsed);
+          applyPlaybackVisibilityFast(ch, stopElapsed, true);
+        } else {
+          applyChapterModelState(ch, stopElapsed, {
+            skipOutlineRebuild: true,
+            skipOverlaySync: false,
+            forceElapsed: stopElapsed
+          });
+        }
+        syncTransformVisualOverlays();
+        renderViewportFrame();
+      }
       return;
     }
     clearPlaybackSeekLocks();
@@ -21542,6 +22537,7 @@ export function useMovieEditor() {
     if (selModelId.value) hidePivotHelpers(selModelId.value);
     selModelNodeId.value = null;
     selModelId.value = null;
+    lastSelectionFormSyncKey = "";
     clearLiveAnimEditorState();
     resetModelFormDefaults();
     modelFormRevision.value++;
@@ -22153,7 +23149,48 @@ export function useMovieEditor() {
   }
 
   // Subtitles
+  function resetSubtitleForm() {
+    const lastSub = sortedSubtitles.value[sortedSubtitles.value.length - 1];
+    subForm.startTime = roundInt(lastSub ? lastSub.endTime : 0);
+    subForm.endTime = roundInt(duration.value > 0 ? duration.value : subForm.startTime + 5);
+    subForm.text = "";
+    subForm.color = "#ffffff";
+    subForm.backgroundColor = SUBTITLE_DEFAULT_BACKGROUND;
+    subForm.displayMode = "fadeIn";
+  }
+
+  function resetSubtitleEditing() {
+    editingSId = null;
+    resetSubtitleForm();
+  }
+
+  /** 加载场景后同步字幕 ID 计数器，并修复历史重复 ID（避免编辑/删除命中错误字幕） */
+  function syncSubtitleIdsAndCounter(list: Subtitle[]) {
+    let max = Number(sStore.subtitleIdCounter) || 0;
+    for (const sub of list) {
+      const m = /^sub_(\d+)$/.exec(sub.id || "");
+      if (m) max = Math.max(max, parseInt(m[1], 10));
+    }
+    const used = new Set<string>();
+    for (const sub of list) {
+      if (!sub.id || used.has(sub.id)) {
+        let nextId = "";
+        do {
+          nextId = `sub_${++max}`;
+        } while (used.has(nextId));
+        sub.id = nextId;
+        sub.updatedAt = new Date().toISOString();
+      }
+      used.add(sub.id);
+    }
+    if (max > (Number(sStore.subtitleIdCounter) || 0)) sStore.subtitleIdCounter = max;
+  }
+
   function addOrUpdateSub() {
+    if (!subtitleEditable.value) {
+      toastShow("请先在左侧选择动画组件，再编辑对应字幕", "warning");
+      return;
+    }
     if (!subForm.text.trim()) {
       toastShow("请输入字幕文本", "warning");
       return;
@@ -22175,47 +23212,59 @@ export function useMovieEditor() {
       toastShow("结束时间不能超过视频总时长", "warning");
       return;
     }
+    const selectedNode = selectedNodeId.value ? getNodeById(nodes.value, selectedNodeId.value) : null;
+    const selectedAnimId = selectedNode && isAnimationNode(selectedNode) ? selectedNode.id : null;
+    if (!selectedAnimId) {
+      toastShow("请先在左侧选择动画组件，再编辑对应字幕", "warning");
+      return;
+    }
     if (editingSId) {
       const s = subtitles.value.find(x => x.id === editingSId);
-      if (s) {
-        sStore.updateSubtitle(s, {
-          startTime: normalizedStart,
-          endTime: normalizedEnd,
-          text: subForm.text,
-          color: subForm.color,
-          backgroundColor: subForm.backgroundColor,
-          displayMode: "fadeIn"
-        });
+      if (!s || s.parentNodeId !== selectedAnimId) {
+        editingSId = null;
+        toastShow("所选字幕不属于当前动画组件，请重新选择字幕", "warning");
+        return;
       }
+      sStore.updateSubtitle(s, {
+        startTime: normalizedStart,
+        endTime: normalizedEnd,
+        text: subForm.text,
+        color: subForm.color,
+        backgroundColor: subForm.backgroundColor,
+        displayMode: "fadeIn"
+      });
       editingSId = null;
     } else {
       if (!currProj.value) return;
-      const parentNodeId = selectedNodeId.value || selectedChapterId.value || activeVideoId.value;
-      if (!parentNodeId) {
-        toastShow("请先选择视频或动画节点", "warning");
-        return;
-      }
-      const s = sStore.createSubtitle(
+      const parentNodeId = selectedAnimId;
+      const usedIds = new Set((currProj.value.subtitles || []).map(x => x.id));
+      let s = sStore.createSubtitle(
         currProj.value.id,
         parentNodeId,
         subForm.text,
         normalizedStart,
         normalizedEnd
       );
+      while (usedIds.has(s.id)) {
+        s = sStore.createSubtitle(
+          currProj.value.id,
+          parentNodeId,
+          subForm.text,
+          normalizedStart,
+          normalizedEnd
+        );
+      }
       s.color = subForm.color;
       s.backgroundColor = subForm.backgroundColor;
       s.displayMode = "fadeIn";
       currProj.value.subtitles.push(s);
     }
     // Reset form with smart defaults
-    const lastSub = sortedSubtitles.value[sortedSubtitles.value.length - 1];
-    subForm.startTime = roundInt(lastSub ? lastSub.endTime : 0);
-    subForm.endTime = roundInt(duration.value > 0 ? duration.value : subForm.startTime + 5);
-    subForm.text = "";
-    activeSubId = null;
+    resetSubtitleForm();
   }
 
   function editSub(s: Subtitle) {
+    if (!subtitleEditable.value) return;
     editingSId = s.id;
     subForm.startTime = roundInt(s.startTime);
     subForm.endTime = roundInt(s.endTime);
@@ -22226,13 +23275,13 @@ export function useMovieEditor() {
   }
 
   function delSub(s: Subtitle) {
+    if (!subtitleEditable.value) return;
     ElMessageBox.confirm("确定删除此字幕？", "确认", { type: "warning" })
       .then(() => {
         if (currProj.value) {
           const i = currProj.value.subtitles.findIndex(x => x.id === s.id);
           if (i !== -1) currProj.value.subtitles.splice(i, 1);
           if (editingSId === s.id) editingSId = null;
-          activeSubId = null;
         }
       })
       .catch(() => {});
@@ -22403,7 +23452,12 @@ export function useMovieEditor() {
       applyChapterEditorVisualState(ch);
       syncChapterForm(ch);
       syncModelSelectionForChapter(ch);
-      cutPlaybackToTime(resumeTime, ch, { keepPlaying: wasPlaying });
+      cutPlaybackToTime(resumeTime, ch, {
+        keepPlaying: wasPlaying,
+        // 退出预览时时钟停在 resumeTime，镜头必须按同一时刻采样；
+        // 否则会出现「时钟在段中、镜头已飞到末帧」的错位。
+        cameraElapsed: Math.max(0, resumeTime - (Number(ch.startTime) || 0))
+      });
     }
     isPlaying.value = wasPlaying;
     if (wasPlaying && videoEl.value?.paused) {
@@ -22426,6 +23480,17 @@ export function useMovieEditor() {
   function onKey(e: KeyboardEvent) {
     if (editorInitializing.value) return;
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (
+      !viewOnly.value &&
+      !isPreviewMode.value &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      (e.code === "KeyW" || e.code === "KeyE")
+    ) {
+      if (e.code === "KeyW") setTransformGizmoMode("translate");
+      else setTransformGizmoMode("rotate");
+    }
     if (e.code === "Space") {
       e.preventDefault();
       togglePlay();
@@ -22544,6 +23609,8 @@ export function useMovieEditor() {
     const ch = getActiveChapter();
     // 含切到其他动画、或离开动画节点（selectedChapterId → null）
     const chapterIdChanged = prevChapterId !== selectedChapterId.value;
+    const selectionSyncKey = `${selectedChapterId.value ?? ""}|${selModelId.value ?? ""}|${selModelNodeId.value ?? ""}`;
+    const selectionAlreadySynced = selectionSyncKey === lastSelectionFormSyncKey;
 
     if (chapterIdChanged && prevChapterId) {
       // 落盘/清草稿已在 navigateToChapter 完成；此处只清 UI 选中
@@ -22557,7 +23624,7 @@ export function useMovieEditor() {
         );
         // 播放中切章保留选中，避免模型树/视口高亮被清空；暂停切章仍按原逻辑清空。
         if (playbackActive) {
-          if (selModel.value) {
+          if (selModel.value && !selectionAlreadySynced) {
             syncModelForm(ch);
           }
           lastIntroStateKey = "";
@@ -22585,7 +23652,7 @@ export function useMovieEditor() {
       return;
     }
 
-    if (selModel.value) {
+    if (selModel.value && !selectionAlreadySynced) {
       syncModelForm(ch);
     }
     lastIntroStateKey = "";
@@ -22600,14 +23667,20 @@ export function useMovieEditor() {
     if (selModelId.value) hidePivotHelpers(selModelId.value);
     updateSelectionHighlight();
     if (selModelId.value) {
-      syncModelForm(getActiveChapter());
+      const selectionSyncKey = `${selectedChapterId.value ?? ""}|${selModelId.value ?? ""}|${selModelNodeId.value ?? ""}`;
+      if (selectionSyncKey !== lastSelectionFormSyncKey) {
+        syncModelForm(getActiveChapter());
+      }
       syncMaterialUiFromModel();
-      modelFormRevision.value++;
     }
   });
 
   watch(selModelId, id => {
     if (id) syncMaterialUiFromModel();
+  });
+
+  watch([activeAnimClipId, editingSeg, editingSegMode], () => {
+    syncTransformControlsAttachment();
   });
 
   watch(rightTab, tab => {
@@ -22725,6 +23798,7 @@ export function useMovieEditor() {
     }
 
     pStore.clearInvalidVideoData();
+    if (currProj.value?.subtitles) syncSubtitleIdsAndCounter(currProj.value.subtitles);
     await nextTick();
     if (!editorAlive) return;
     init3D();
@@ -22859,6 +23933,7 @@ export function useMovieEditor() {
     clearDeferredMediaSeek();
     resumeProjectPersist();
     unbindViewportPicking();
+    disposeTransformControls();
     unbindControlsInteraction();
     clearHoverHighlight();
     clearSelectionHighlight();
@@ -23725,6 +24800,163 @@ export function useMovieEditor() {
     };
   }
 
+  /** QA only：把当前片段目标包围盒中心投影到屏幕，便于 e2e 模拟视口点选。 */
+  function getViewportPickPoints() {
+    if (!camera || !canvasEl.value) return [];
+    const rect = canvasEl.value.getBoundingClientRect();
+    const out: Array<{ nodeId: string | null; x: number; y: number; world: number[] }> = [];
+    const seen = new Set<string>();
+    const temp = new THREE.Vector3();
+    const isDescendantOrSelf = (node: THREE.Object3D | null | undefined, ancestor: THREE.Object3D) => {
+      let cur: THREE.Object3D | null | undefined = node;
+      while (cur) {
+        if (cur === ancestor) return true;
+        cur = cur.parent;
+      }
+      return false;
+    };
+    for (const t of getActiveAnimationClip()?.targets || []) {
+      const key = `${t.modelId}|${t.nodeId ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const obj = getTransformTarget(t.modelId, t.nodeId ?? null);
+      if (!obj) continue;
+      obj.updateWorldMatrix(true, true);
+      const candidates: Array<{ x: number; y: number }> = [];
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      const pushProjected = (world: THREE.Vector3) => {
+        temp.copy(world).project(camera);
+        if (temp.z > 1 || temp.z < -1) return;
+        const sx = Math.round(rect.left + (temp.x * 0.5 + 0.5) * rect.width);
+        const sy = Math.round(rect.top + (-temp.y * 0.5 + 0.5) * rect.height);
+        if (!Number.isFinite(sx) || !Number.isFinite(sy)) return;
+        minX = Math.min(minX, sx);
+        minY = Math.min(minY, sy);
+        maxX = Math.max(maxX, sx);
+        maxY = Math.max(maxY, sy);
+        if (candidates.length < 160) candidates.push({ x: sx, y: sy });
+      };
+      const box = new THREE.Box3().setFromObject(obj);
+      let center: THREE.Vector3 | null = null;
+      if (!box.isEmpty()) {
+        center = box.getCenter(new THREE.Vector3());
+        pushProjected(center);
+      }
+      obj.traverse(child => {
+        const mesh = child as THREE.Mesh;
+        if (!mesh.isMesh || !mesh.visible) return;
+        const pos = mesh.geometry?.getAttribute?.("position");
+        if (!pos || !pos.count) return;
+        const stride = Math.max(1, Math.floor(pos.count / 48));
+        for (let i = 0; i < pos.count && candidates.length < 160; i += stride) {
+          temp.fromBufferAttribute(pos as THREE.BufferAttribute, i).applyMatrix4(mesh.matrixWorld);
+          pushProjected(temp);
+        }
+      });
+      if (Number.isFinite(minX) && Number.isFinite(maxX)) {
+        const cols = 8;
+        const rows = 8;
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            candidates.push({
+              x: Math.round(minX + ((maxX - minX) * c) / Math.max(1, cols - 1)),
+              y: Math.round(minY + ((maxY - minY) * r) / Math.max(1, rows - 1))
+            });
+          }
+        }
+      }
+      let chosen: { x: number; y: number; world: number[] } | null = null;
+      for (const cand of candidates) {
+        const hit = raycastAt(cand.x, cand.y);
+        if (!hit || hit.modelId !== t.modelId) continue;
+        if (!isDescendantOrSelf(hit.hitObject, obj)) continue;
+        chosen = {
+          x: cand.x,
+          y: cand.y,
+          world: [hit.hitPoint.x, hit.hitPoint.y, hit.hitPoint.z].map(v => +v.toFixed(3))
+        };
+        break;
+      }
+      if (!chosen) {
+        if (!center) continue;
+        const projected = center.clone().project(camera);
+        chosen = {
+          x: Math.round(rect.left + (projected.x * 0.5 + 0.5) * rect.width),
+          y: Math.round(rect.top + (-projected.y * 0.5 + 0.5) * rect.height),
+          world: [center.x, center.y, center.z].map(v => +v.toFixed(3))
+        };
+      }
+      out.push({ nodeId: t.nodeId ?? null, x: chosen.x, y: chosen.y, world: chosen.world });
+    }
+    return out;
+  }
+
+  /** QA only：对比当前选中片段目标与实时编辑段，定位冗余回写字段。 */
+  function getClipTargetDebug() {
+    const clip = getActiveAnimationClip();
+    const model = selModel.value;
+    const nodeId = selModelNodeId.value;
+    const key = model ? normalizeClipNodeKey(model.id, nodeId) : "";
+    const target = clip && model ? clip.targets.find(t => normalizeClipNodeKey(t.modelId, t.nodeId ?? null) === key) : null;
+    const live = clip && model && animSegments[0] ? liveSegmentToTarget(model.id, nodeId, animSegments[0]) : null;
+    return JSON.parse(
+      JSON.stringify({
+        clipId: clip?.id ?? null,
+        modelId: model?.id ?? null,
+        nodeId,
+        target,
+        live,
+        hasEdits: model ? clipLiveHasUserEdits(model, nodeId) : false,
+        animDirty: animDirty.value
+      })
+    );
+  }
+
+  /** QA only：坐标轴测试探针，返回挂载对象世界坐标、当前轴与缩放系数，便于 e2e 精确命中操作柄。 */
+  function getTransformGizmoProbe() {
+    const tc = transformControls;
+    if (!tc || !camera) return null;
+    const attached = tc.object ?? null;
+    const target = attached ?? transformControlObject ?? null;
+    const targetWorld = new THREE.Vector3();
+    if (target) target.getWorldPosition(targetWorld);
+    const targetOriginWorld = new THREE.Vector3();
+    if (transformControlObject) transformControlObject.getWorldPosition(targetOriginWorld);
+    const targetWorldQuat = new THREE.Quaternion();
+    if (transformControlObject) transformControlObject.getWorldQuaternion(targetWorldQuat);
+    const cameraWorld = new THREE.Vector3();
+    camera.getWorldPosition(cameraWorld);
+    const factor =
+      targetWorld.distanceTo(cameraWorld) *
+      Math.min(1.9 * Math.tan((Math.PI * camera.fov) / 360) / camera.zoom, 7) *
+      (tc.size / 4);
+    return {
+      mode: tc.mode,
+      space: tc.space,
+      axis: tc.axis,
+      dragging: !!tc.dragging,
+      enabled: !!tc.enabled,
+      helperVisible: !!transformControlHelper?.visible,
+      attachedTo: attached === transformGizmoProxy ? "mesh-center" : "target",
+      targetWorld: [targetWorld.x, targetWorld.y, targetWorld.z],
+      targetOriginWorld: [targetOriginWorld.x, targetOriginWorld.y, targetOriginWorld.z],
+      targetWorldQuat: [targetWorldQuat.x, targetWorldQuat.y, targetWorldQuat.z, targetWorldQuat.w],
+      usingSegment: !!(editingSeg.value && animSegmentsBelongToCurrentSelection()),
+      editingSegMode: editingSegMode.value,
+      factor,
+      camPos: [camera.position.x, camera.position.y, camera.position.z],
+      camFov: camera.fov,
+      camAspect: camera.aspect,
+      canvasRect: (() => {
+        const rect = canvasEl.value?.getBoundingClientRect();
+        return rect ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height } : null;
+      })()
+    };
+  }
+
   function getModelMaterialProbe() {
     const out: Array<{
       name: string;
@@ -23807,6 +25039,9 @@ export function useMovieEditor() {
     getProgramWarmupProbe,
     getPlus360GarageDebug,
     getThreeDebug,
+    getViewportPickPoints,
+    getClipTargetDebug,
+    getTransformGizmoProbe,
     getModelMaterialProbe,
     isLooping,
     playbackRate,
@@ -23871,6 +25106,7 @@ export function useMovieEditor() {
     chapterFormRevision,
     chForm,
     subForm,
+    subtitleEditable,
     mOff,
     mScl,
     mVis,
@@ -24075,6 +25311,12 @@ export function useMovieEditor() {
     liveSeg,
     onRotChange,
     onPivotChange,
+    transformGizmoMode,
+    transformGizmoSpace,
+    transformGizmoVisible,
+    transformGizmoDragging,
+    setTransformGizmoMode,
+    toggleTransformGizmoSpace,
     seekTrack,
     jumpToChapter,
     chapterLastFrameTime,
@@ -24159,6 +25401,7 @@ export function useMovieEditor() {
     addOrUpdateSub,
     editSub,
     delSub,
+    resetSubtitleEditing,
     doExport,
     saveSceneToServer,
     loadSceneByCode,
